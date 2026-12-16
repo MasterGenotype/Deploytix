@@ -4,7 +4,7 @@ use crate::config::DeploymentConfig;
 use crate::utils::command::CommandRunner;
 use crate::utils::error::Result;
 use std::fs;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use tracing::info;
 
 /// Create user account
@@ -182,38 +182,64 @@ fn configure_bashrc_path(install_root: &str, username: &str) -> Result<()> {
     Ok(())
 }
 
-/// Configure sudoers for wheel group
+/// Drop-in that grants the wheel group sudo. Behaviour is unchanged from the
+/// old in-place edit (NOPASSWD, as the original bash installer did); only the
+/// mechanism moved.
+const SUDOERS_DROPIN: &str = "/etc/sudoers.d/10-deploytix-wheel";
+const SUDOERS_WHEEL_RULE: &str = "%wheel ALL=(ALL:ALL) NOPASSWD: ALL\n";
+
+/// Whether a sudoers file pulls in `/etc/sudoers.d` (`@includedir`, or the
+/// older `#includedir` spelling, which is a directive, not a comment).
+fn includes_sudoers_d(sudoers: &str) -> bool {
+    sudoers.lines().any(|l| {
+        let l = l.trim_start();
+        l.starts_with("@includedir /etc/sudoers.d") || l.starts_with("#includedir /etc/sudoers.d")
+    })
+}
+
+/// Configure sudoers for the wheel group.
+///
+/// Writes a 0440 drop-in under `/etc/sudoers.d` and checks it with
+/// `visudo -cf` inside the target, removing it again if the check fails.
+/// `/etc/sudoers` itself is no longer rewritten: the old code read it with
+/// `unwrap_or_default`, so a read failure replaced it with an empty file, and
+/// nothing checked the result. A sudoers that does not include
+/// `/etc/sudoers.d` is an error rather than a silent no-op.
 fn configure_sudoers(cmd: &CommandRunner, install_root: &str) -> Result<()> {
+    use crate::utils::error::DeploytixError;
     info!("Configuring sudoers for wheel group");
 
-    let sudoers_path = format!("{}/etc/sudoers", install_root);
-
     if cmd.is_dry_run() {
-        println!("  [dry-run] Would enable wheel group in sudoers");
+        println!(
+            "  [dry-run] Would write {} for the wheel group",
+            SUDOERS_DROPIN
+        );
         return Ok(());
     }
 
-    // Read current sudoers
-    let content = fs::read_to_string(&sudoers_path).unwrap_or_default();
+    let sudoers_path = format!("{}/etc/sudoers", install_root);
+    let content = fs::read_to_string(&sudoers_path).map_err(|e| {
+        DeploytixError::ConfigError(format!(
+            "cannot read {sudoers_path} to check that it includes /etc/sudoers.d: {e}"
+        ))
+    })?;
+    if !includes_sudoers_d(&content) {
+        return Err(DeploytixError::ConfigError(format!(
+            "{sudoers_path} does not include /etc/sudoers.d; not editing it in place. \
+             Add `@includedir /etc/sudoers.d` or grant wheel sudo by hand."
+        )));
+    }
 
-    // Enable wheel group NOPASSWD (matching original script behavior)
-    // Uncomment: # %wheel ALL=(ALL:ALL) NOPASSWD: ALL
-    let new_content = content
-        .lines()
-        .map(|line| {
-            if line.contains("# %wheel ALL=(ALL:ALL) NOPASSWD: ALL") {
-                "%wheel ALL=(ALL:ALL) NOPASSWD: ALL"
-            } else if line.contains("# %wheel ALL=(ALL) NOPASSWD: ALL") {
-                "%wheel ALL=(ALL) NOPASSWD: ALL"
-            } else {
-                line
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
+    let dir = format!("{}/etc/sudoers.d", install_root);
+    fs::create_dir_all(&dir)?;
+    let dropin = format!("{}{}", install_root, SUDOERS_DROPIN);
+    crate::utils::secret::write_private(&dropin, SUDOERS_WHEEL_RULE)?;
+    fs::set_permissions(&dropin, fs::Permissions::from_mode(0o440))?;
 
-    fs::write(&sudoers_path, new_content + "\n")?;
-
+    if let Err(e) = cmd.run_in_chroot(install_root, &format!("visudo -cf {}", SUDOERS_DROPIN)) {
+        let _ = fs::remove_file(&dropin);
+        return Err(e);
+    }
     Ok(())
 }
 
@@ -250,6 +276,22 @@ pub fn lock_root_account(cmd: &CommandRunner, install_root: &str) -> Result<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sudoers_includedir_detection() {
+        assert!(includes_sudoers_d(
+            "root ALL=(ALL:ALL) ALL\n@includedir /etc/sudoers.d\n"
+        ));
+        assert!(includes_sudoers_d("#includedir /etc/sudoers.d\n"));
+        assert!(!includes_sudoers_d("## @includedir /etc/sudoers.d\n"));
+        assert!(!includes_sudoers_d(""));
+    }
+
+    #[test]
+    fn useradd_quotes_username_and_groups() {
+        let c = build_useradd_command("alice", "wheel,video", None);
+        assert_eq!(c, "useradd -m -G wheel,video -s /bin/bash alice");
+    }
 
     #[test]
     fn an_ordinary_install_creates_the_home_directory() {
