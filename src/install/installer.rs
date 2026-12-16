@@ -838,21 +838,14 @@ impl Installer {
 
         // 1. Unmount all filesystems under INSTALL_ROOT (deepest first)
         if let Ok(mounts) = fs::read_to_string("/proc/mounts") {
-            let mut mount_points: Vec<&str> = mounts
-                .lines()
-                .filter_map(|line| {
-                    let parts: Vec<&str> = line.split_whitespace().collect();
-                    if parts.len() >= 2 && parts[1].starts_with(INSTALL_ROOT) {
-                        Some(parts[1])
-                    } else {
-                        None
-                    }
-                })
-                .collect();
+            // At or under INSTALL_ROOT only: a bare prefix match would also
+            // take a sibling such as /installer.
+            let mut mount_points = crate::cleanup::mounts_under(&mounts, INSTALL_ROOT);
 
             mount_points.sort_by_key(|b| std::cmp::Reverse(b.matches('/').count()));
 
-            for mp in mount_points {
+            for mp in &mount_points {
+                let mp = mp.as_str();
                 info!("Emergency cleanup: unmounting {}", mp);
                 if self.cmd.force_run("umount", &[mp]).is_err() {
                     // Try lazy unmount as fallback
@@ -888,7 +881,12 @@ impl Installer {
                 .filter_map(|e| e.ok())
                 .filter_map(|e| {
                     let name = e.file_name().to_string_lossy().to_string();
-                    if name.starts_with("Crypt-") || name.starts_with("temporary-cryptsetup-") {
+                    // Only mappings on the target disk: the host's own
+                    // Crypt-Root on a deploytix-installed machine shares the
+                    // naming scheme and must not be force-closed.
+                    if (name.starts_with("Crypt-") || name.starts_with("temporary-cryptsetup-"))
+                        && crate::cleanup::owns_mapping(&name, Some(&self.config.disk.device))
+                    {
                         Some(name)
                     } else {
                         None

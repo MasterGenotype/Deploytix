@@ -185,36 +185,124 @@ pub fn users_in_tree(
     hits
 }
 
-/// Everything on the host that is currently using `disk` (or a partition of
-/// it, or a device stacked on one): mount points and active swap. Each entry
-/// reads like `"/dev/sda2 mounted on /"` or `"/dev/sda3 used as swap"`.
-///
-/// An empty list means the disk is free to repartition.
-pub fn device_users(disk: &str) -> Vec<String> {
-    let disk_name = Path::new(disk)
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_default();
-    let tree = disk_tree(&disk_name);
+/// One entry of /proc/mounts or /proc/swaps: the source device, the mount
+/// point (`None` for swap), and a human-readable description.
+struct DeviceUse {
+    source: String,
+    mount_point: Option<String>,
+    desc: String,
+}
 
-    let mut sources = Vec::new();
+fn current_device_uses() -> Vec<DeviceUse> {
+    let mut uses = Vec::new();
     let mounts = fs::read_to_string("/proc/mounts").unwrap_or_default();
     for line in mounts.lines() {
         let mut f = line.split_whitespace();
         if let (Some(dev), Some(mnt)) = (f.next(), f.next()) {
             // /proc/mounts octal-escapes spaces in mount points.
             let mnt = mnt.replace("\\040", " ");
-            sources.push((dev.to_string(), format!("{} mounted on {}", dev, mnt)));
+            uses.push(DeviceUse {
+                source: dev.to_string(),
+                desc: format!("{} mounted on {}", dev, mnt),
+                mount_point: Some(mnt),
+            });
         }
     }
     let swaps = fs::read_to_string("/proc/swaps").unwrap_or_default();
     for line in swaps.lines().skip(1) {
         if let Some(dev) = line.split_whitespace().next() {
-            sources.push((dev.to_string(), format!("{} used as swap", dev)));
+            uses.push(DeviceUse {
+                source: dev.to_string(),
+                mount_point: None,
+                desc: format!("{} used as swap", dev),
+            });
         }
     }
+    uses
+}
 
+fn basename(path: &str) -> String {
+    Path::new(path)
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default()
+}
+
+/// Everything on the host that is currently using `disk` (or a partition of
+/// it, or a device stacked on one): mount points and active swap. Each entry
+/// reads like `"/dev/sda2 mounted on /"` or `"/dev/sda3 used as swap"`.
+///
+/// An empty list means the disk is free to repartition.
+pub fn device_users(disk: &str) -> Vec<String> {
+    let tree = disk_tree(&basename(disk));
+    let sources: Vec<(String, String)> = current_device_uses()
+        .into_iter()
+        .map(|u| (u.source, u.desc))
+        .collect();
     users_in_tree(disk, &tree, &sources, kernel_name)
+}
+
+/// Whether the host uses `dev` (a `/dev/mapper/*` path or any block device),
+/// or anything stacked on it, *outside* `root`: mounted somewhere not at or
+/// under `root`, or active as swap. Used by cleanup so it never closes the
+/// host's own mappings (a deploytix-installed host has its own `Crypt-Root`).
+pub fn used_outside(dev: &str, root: &str) -> bool {
+    let Some(name) = kernel_name(dev) else {
+        return false;
+    };
+    let tree = disk_tree(&name);
+    current_device_uses().into_iter().any(|u| {
+        let inside_root = match &u.mount_point {
+            Some(mp) => mp == root || mp.starts_with(&format!("{root}/")),
+            None => false,
+        };
+        !inside_root && kernel_name(&u.source).is_some_and(|n| tree.contains(&n))
+    })
+}
+
+/// The whole disks (`sda`, `nvme0n1`) underneath a block device, following
+/// `/sys/class/block/*/slaves` through dm-crypt/LVM down to partitions and
+/// then to their parent disk.
+pub fn backing_disks(dev: &str) -> std::collections::HashSet<String> {
+    let mut disks = std::collections::HashSet::new();
+    let Some(start) = kernel_name(dev) else {
+        return disks;
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut queue = vec![start];
+    while let Some(name) = queue.pop() {
+        if !seen.insert(name.clone()) {
+            continue;
+        }
+        let sys = format!("/sys/class/block/{}", name);
+        let slaves: Vec<String> = fs::read_dir(format!("{sys}/slaves"))
+            .map(|rd| {
+                rd.flatten()
+                    .map(|e| e.file_name().to_string_lossy().to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !slaves.is_empty() {
+            queue.extend(slaves);
+        } else if Path::new(&format!("{sys}/partition")).exists() {
+            // /sys/class/block/sda1 -> ../../devices/.../sda/sda1
+            if let Some(parent) = fs::canonicalize(&sys)
+                .ok()
+                .and_then(|p| p.parent().map(|p| p.to_path_buf()))
+                .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
+            {
+                disks.insert(parent);
+            }
+        } else {
+            disks.insert(name);
+        }
+    }
+    disks
+}
+
+/// Whether `dev` sits (directly or through stacked devices) on `disk`.
+pub fn is_on_disk(dev: &str, disk: &str) -> bool {
+    backing_disks(dev).contains(&basename(disk))
 }
 
 /// List available block devices

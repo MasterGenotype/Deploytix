@@ -34,8 +34,8 @@ impl Cleaner {
         // Unmount all filesystems, then close any LUKS containers. Both carry
         // on past a failure so as much as possible is released, then report
         // what is still held.
-        let mut held = self.unmount_all();
-        held.extend(self.close_encrypted_volumes());
+        let mut held = self.unmount_all(device);
+        held.extend(self.close_encrypted_volumes(device));
 
         if !held.is_empty() {
             // A busy filesystem or an open container on the target: wiping
@@ -68,15 +68,20 @@ impl Cleaner {
     /// Unmount all filesystems under install root.
     ///
     /// Returns the mount points still mounted afterwards (empty in dry-run).
-    fn unmount_all(&self) -> Vec<String> {
+    fn unmount_all(&self, target: Option<&str>) -> Vec<String> {
         info!("Unmounting all filesystems under {}", INSTALL_ROOT);
 
-        // Disable swap devices that were set up for the installation
-        // (avoid disabling all host swap with -a)
+        // Disable swap that was set up for the installation: swap files under
+        // the install root, and swap on a mapping that sits on the target disk.
+        // A bare `Crypt-*` name is not enough: a deploytix-installed host has
+        // its own `Crypt-Swap`.
         let mounts = fs::read_to_string("/proc/swaps").unwrap_or_default();
         for line in mounts.lines().skip(1) {
             if let Some(device) = line.split_whitespace().next() {
-                if device.starts_with(INSTALL_ROOT) || device.contains("/dev/mapper/Crypt-") {
+                let on_target = target.is_some_and(|t| {
+                    device.starts_with("/dev/") && crate::disk::detection::is_on_disk(device, t)
+                });
+                if device.starts_with(&format!("{INSTALL_ROOT}/")) || on_target {
                     let _ = self.cmd.run("swapoff", &[device]);
                 }
             }
@@ -123,7 +128,7 @@ impl Cleaner {
     /// operations.
     ///
     /// Returns the mappings still open afterwards (empty in dry-run).
-    fn close_encrypted_volumes(&self) -> Vec<String> {
+    fn close_encrypted_volumes(&self, target: Option<&str>) -> Vec<String> {
         info!("Closing any open LUKS encrypted volumes");
 
         // Kill orphaned cryptsetup processes first (they hold dm mappings open)
@@ -136,7 +141,7 @@ impl Cleaner {
                 .filter_map(|e| e.ok())
                 .filter_map(|e| {
                     let name = e.file_name().to_string_lossy().to_string();
-                    if is_cleanup_mapping(&name) {
+                    if is_cleanup_mapping(&name) && owns_mapping(&name, target) {
                         Some(name)
                     } else {
                         None
@@ -158,6 +163,9 @@ impl Cleaner {
             return Vec::new();
         }
         open_cleanup_mappings(mapper_dir)
+            .into_iter()
+            .filter(|path| owns_mapping(path.trim_start_matches("/dev/mapper/"), target))
+            .collect()
     }
 
     /// Kill orphaned `cryptsetup` processes (PPID == 1) that may be holding
@@ -324,13 +332,28 @@ impl Cleaner {
 }
 
 /// Mount points in `mounts` (the text of `/proc/mounts`) at or under `root`.
-fn mounts_under(mounts: &str, root: &str) -> Vec<String> {
+pub fn mounts_under(mounts: &str, root: &str) -> Vec<String> {
     mounts
         .lines()
         .filter_map(|line| line.split_whitespace().nth(1))
         .filter(|mp| *mp == root || mp.starts_with(&format!("{root}/")))
         .map(str::to_string)
         .collect()
+}
+
+/// Whether cleanup may close the mapping `name` (under `/dev/mapper`).
+///
+/// With a target disk: only mappings that sit on it. Without one: any
+/// deploytix-named mapping the host is not using outside the install root.
+/// Either way, the host's own `Crypt-Root`/`Crypt-Home` on a
+/// deploytix-installed machine are left alone (they used to be closed, or
+/// reported as "still held", which made `deploytix cleanup` always fail).
+pub fn owns_mapping(name: &str, target: Option<&str>) -> bool {
+    let path = format!("/dev/mapper/{name}");
+    match target {
+        Some(disk) => crate::disk::detection::is_on_disk(&path, disk),
+        None => !crate::disk::detection::used_outside(&path, INSTALL_ROOT),
+    }
 }
 
 /// Whether a `/dev/mapper` name is one cleanup is responsible for closing.
@@ -370,6 +393,12 @@ mod tests {
     }
 
     #[test]
+    fn a_mapping_not_on_the_target_disk_is_not_ours() {
+        // No such mapping exists, so it cannot sit on the target disk.
+        assert!(!owns_mapping("Crypt-NoSuchMapping-test", Some("/dev/sdzz")));
+    }
+
+    #[test]
     fn only_deploytix_mappings_are_cleanups_business() {
         assert!(is_cleanup_mapping("Crypt-Root"));
         assert!(is_cleanup_mapping("Crypt-Root-1"));
@@ -396,6 +425,6 @@ mod tests {
     #[test]
     fn dry_run_cleanup_reports_nothing_held() {
         let c = Cleaner::new(true);
-        assert!(c.close_encrypted_volumes().is_empty());
+        assert!(c.close_encrypted_volumes(None).is_empty());
     }
 }
