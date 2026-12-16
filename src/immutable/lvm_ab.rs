@@ -474,7 +474,7 @@ pub fn run_update(
         // the way), so a slot flip carries the database with the files it
         // describes. After the rsync above, which would otherwise overwrite it
         // with the running slot's copy, and before pacman writes an entry.
-        crate::immutable::pacman_db::ensure_in_target(cmd, &t);
+        crate::immutable::pacman_db::ensure_in_target(cmd, &t)?;
 
         let staged = update::stage_local_pkgs(cmd, &local_files)?;
         // Bracket the transaction with two `pacman -Q` reads against the slot's

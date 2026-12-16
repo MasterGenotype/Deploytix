@@ -587,7 +587,7 @@ where
         // the way), so what this transaction records rolls back with what it
         // installs. Must run after the /var rbind above, which is what the
         // bind covers, and before pacman writes a single entry.
-        pacman_db::ensure_in_target(cmd, &target);
+        pacman_db::ensure_in_target(cmd, &target)?;
         let changes = body(cmd, &target, &id)?;
         // Any of the bodies can reinstall `hhd-git` (`--aur`, `deploytix aur`,
         // a local package), which reverts deploytix's patches to it — and on
