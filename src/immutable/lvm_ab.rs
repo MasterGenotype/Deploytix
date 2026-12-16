@@ -65,8 +65,12 @@ impl SlotState {
     }
 
     /// Parse the `key=value` state-file format.
-    pub fn from_conf(text: &str) -> SlotState {
-        let mut active = "A".to_string();
+    ///
+    /// Fails on a file that does not name a valid active slot (`A`/`B`) and
+    /// a volume group. A torn or truncated write used to parse as "slot A
+    /// active, no VG", which then drove a build into whatever that implied.
+    pub fn from_conf(text: &str) -> Result<SlotState> {
+        let mut active = None;
         let mut vg = String::new();
         let mut roothash_a = String::new();
         let mut roothash_b = String::new();
@@ -78,7 +82,7 @@ impl SlotState {
             if let Some((k, v)) = line.split_once('=') {
                 let v = v.trim().to_string();
                 match k.trim() {
-                    "active" => active = v,
+                    "active" => active = Some(v.to_uppercase()),
                     "vg" => vg = v,
                     "roothash_a" => roothash_a = v,
                     "roothash_b" => roothash_b = v,
@@ -86,12 +90,36 @@ impl SlotState {
                 }
             }
         }
-        SlotState {
+        let active = match active.as_deref() {
+            Some("A") | Some("B") => active.unwrap(),
+            Some(other) => {
+                return Err(DeploytixError::ConfigError(format!(
+                    "{STATE_FILE}: active slot '{other}' is not A or B"
+                )))
+            }
+            None => {
+                return Err(DeploytixError::ConfigError(format!(
+                    "{STATE_FILE} names no active slot (truncated or damaged?)"
+                )))
+            }
+        };
+        if vg.is_empty() {
+            return Err(DeploytixError::ConfigError(format!(
+                "{STATE_FILE} names no volume group (truncated or damaged?)"
+            )));
+        }
+        let valid_hash = |h: &str| h.bytes().all(|b| b.is_ascii_hexdigit());
+        if !valid_hash(&roothash_a) || !valid_hash(&roothash_b) {
+            return Err(DeploytixError::ConfigError(format!(
+                "{STATE_FILE}: a recorded root hash is not hexadecimal"
+            )));
+        }
+        Ok(SlotState {
             active,
             vg,
             roothash_a,
             roothash_b,
-        }
+        })
     }
 
     /// The root hash recorded for `slot`.
@@ -129,6 +157,35 @@ pub fn parse_slot(cmdline: &str) -> Option<String> {
         }
     }
     found
+}
+
+/// The verity root hash named by a kernel cmdline's `deploytix.roothash=`
+/// (last occurrence wins, as for [`parse_slot`]).
+pub fn parse_roothash(cmdline: &str) -> Option<String> {
+    let mut found = None;
+    for token in cmdline.split_whitespace() {
+        if let Some(value) = token.strip_prefix("deploytix.roothash=") {
+            let value = value.trim_matches('"');
+            if !value.is_empty() && value.bytes().all(|b| b.is_ascii_hexdigit()) {
+                found = Some(value.to_string());
+            }
+        }
+    }
+    found
+}
+
+/// The root hash the running slot was booted with: the state file's record,
+/// or, when that is empty, the one on the running kernel's cmdline (the
+/// `verity-ab` hook verified the root against it, so it is valid).
+fn running_roothash(state: &SlotState, running: &str) -> Option<String> {
+    let recorded = state.roothash(running);
+    if !recorded.is_empty() {
+        return Some(recorded.to_string());
+    }
+    let cmdline = std::fs::read_to_string(PROC_CMDLINE).ok()?;
+    (parse_slot(&cmdline).as_deref() == Some(running))
+        .then(|| parse_roothash(&cmdline))
+        .flatten()
 }
 
 /// The slot the running system actually booted from.
@@ -187,7 +244,7 @@ pub fn read_state() -> Result<SlotState> {
              `deploytix update`/`rollback` only apply to immutable installs"
         ))
     })?;
-    Ok(SlotState::from_conf(&text))
+    SlotState::from_conf(&text)
 }
 
 /// Write the slot state to [`STATE_FILE`].
@@ -196,8 +253,46 @@ pub fn write_state(cmd: &CommandRunner, state: &SlotState) -> Result<()> {
         println!("  [dry-run] Would write {STATE_FILE}:\n{}", state.to_conf());
         return Ok(());
     }
-    std::fs::write(STATE_FILE, state.to_conf())?;
+    write_state_to(std::path::Path::new(STATE_FILE), state)
+}
+
+/// Atomically replace `path` with `state`: write a sibling temp file, fsync
+/// it, rename it over `path`, then fsync the directory. A crash leaves either
+/// the old file or the new one, never a torn mix.
+fn write_state_to(path: &std::path::Path, state: &SlotState) -> Result<()> {
+    use std::io::Write;
+    let dir = path.parent().unwrap_or_else(|| std::path::Path::new("/"));
+    let tmp = dir.join(format!(
+        ".{}.tmp",
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("state")
+    ));
+    {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(state.to_conf().as_bytes())?;
+        f.sync_all()?;
+    }
+    std::fs::rename(&tmp, path)?;
+    if let Ok(d) = std::fs::File::open(dir) {
+        let _ = d.sync_all();
+    }
     Ok(())
+}
+
+/// Point boot at `slot` and record it: grub.cfg first (it is what the
+/// firmware actually follows), then the state file. Errors propagate, so a
+/// caller never reports a repoint that did not happen.
+fn point_boot_at(
+    cmd: &CommandRunner,
+    state: &SlotState,
+    slot: &str,
+    roothash: &str,
+) -> Result<SlotState> {
+    activate_slot(cmd, slot, roothash)?;
+    let mut new_state = state.clone();
+    new_state.set_roothash(slot, roothash);
+    new_state.active = slot.to_string();
+    write_state(cmd, &new_state)?;
+    Ok(new_state)
 }
 
 /// `sed` that repoints every GRUB entry's `deploytix.slot=`/`deploytix.roothash=`
@@ -281,7 +376,7 @@ pub fn run_update(
         ));
     }
     let _lock = update::acquire_update_lock(cmd)?;
-    let state = read_state()?;
+    let mut state = read_state()?;
     let vg = state.vg.clone();
 
     // `state.active` is the slot that boots *next*, not the one running now —
@@ -324,6 +419,29 @@ pub fn run_update(
             "[lvm-ab] Building update into inactive slot {} ({}/{}); running slot is {}",
             target, root_lv, hash_lv, session.running
         );
+    }
+
+    // Composing writes into the slot every GRUB entry already names, with that
+    // slot's *old* root hash. If the process dies while the slot is mounted
+    // read-write (power loss, OOM, the GUI killed), the next boot would fail
+    // verity on every entry. So before touching it, point boot back at the
+    // running slot, which this transaction never modifies, and only point it
+    // at the target again once the target is resealed. Errors propagate: if
+    // the repoint fails, nothing has been touched yet.
+    if composing {
+        let running_hash = running_roothash(&state, &session.running).ok_or_else(|| {
+            DeploytixError::ConfigError(format!(
+                "cannot compose onto staged slot {target} safely: the running slot {} has no \
+                 known root hash to keep bootable while {target} is rebuilt. Reboot into \
+                 slot {target} first, or run `deploytix rollback` to discard the staged update.",
+                session.running
+            ))
+        })?;
+        info!(
+            "[lvm-ab] Pointing boot at the running slot {} while slot {} is rebuilt",
+            session.running, target
+        );
+        state = point_boot_at(cmd, &state, &session.running, &running_hash)?;
     }
 
     let (local_files, repo_names) = update::classify_args(extra_packages);
@@ -401,32 +519,14 @@ pub fn run_update(
 
     if let Err(e) = result {
         if composing {
-            // Composing writes into the slot the boot pointer *already* names.
-            // A failed transaction has therefore modified the image that boots
-            // next, without re-sealing it — its recorded root hash no longer
-            // describes it, so the next boot fails verity on the default entry.
-            // Send the pointer back to the running slot, which this transaction
-            // never touched and whose hash is still valid.
-            let running_hash = state.roothash(&session.running).to_string();
-            if running_hash.is_empty() {
-                warn!(
-                    "[lvm-ab] Update failed while composing into slot {}, and slot {} has no \
-                     recorded root hash to fall back to. That slot's image no longer matches \
-                     its hash: pick a good slot at the GRUB prompt if the next boot fails.",
-                    target, session.running
-                );
-            } else {
-                warn!(
-                    "[lvm-ab] Update failed while composing into slot {} (which the boot \
-                     pointer already named). Repointing boot back to the running slot {}, \
-                     whose image is untouched and still sealed; the staged update is lost.",
-                    target, session.running
-                );
-                let mut reverted = state.clone();
-                reverted.active = session.running.clone();
-                let _ = write_state(cmd, &reverted);
-                let _ = activate_slot(cmd, &session.running, &running_hash);
-            }
+            // Boot was pointed back at the running slot before the target was
+            // mounted, so the failed, unsealed image is not what boots next.
+            warn!(
+                "[lvm-ab] Update failed while composing into slot {}. Boot points at the \
+                 running slot {}, which is untouched and still sealed; the update that was \
+                 staged in slot {} is lost.",
+                target, session.running, target
+            );
         } else {
             warn!(
                 "[lvm-ab] Update failed; slot {} left inactive, boot pointer unchanged",
@@ -436,16 +536,21 @@ pub fn run_update(
         return Err(e);
     }
 
-    // Seal the freshly built slot with a new dm-verity tree and repoint boot.
+    // Seal the freshly built slot with a new dm-verity tree, then repoint boot
+    // (grub.cfg first, then the state file).
     let data_dev = lv_path(&vg, root_lv);
     let hash_dev = lv_path(&vg, hash_lv);
-    let roothash = crate::configure::verity::format_verity(cmd, &data_dev, &hash_dev)?;
-
-    let mut new_state = state;
-    new_state.set_roothash(&target, &roothash);
-    new_state.active = target.clone();
-    write_state(cmd, &new_state)?;
-    activate_slot(cmd, &target, &roothash)?;
+    let roothash = match crate::configure::verity::format_verity(cmd, &data_dev, &hash_dev) {
+        Ok(h) => h,
+        Err(e) => {
+            warn!(
+                "[lvm-ab] Sealing slot {} failed; boot still points at slot {}",
+                target, state.active
+            );
+            return Err(e);
+        }
+    };
+    point_boot_at(cmd, &state, &target, &roothash)?;
 
     if composing {
         info!(
@@ -470,6 +575,10 @@ pub fn run_update(
 /// `selection`: `None` or the other slot letter flips slots; an explicit letter
 /// equal to the active slot is a no-op error.
 pub fn run_rollback(cmd: &CommandRunner, selection: Option<&str>, reboot: bool) -> Result<()> {
+    // Serialise against `deploytix update`: flipping the pointer while an
+    // update is rewriting the other slot would boot a half-built, unsealed
+    // image, and the update's error path assumes the pointer did not move.
+    let _lock = update::acquire_update_lock(cmd)?;
     let state = read_state()?;
     let target = match selection {
         None => ab::other_slot(&state.active).to_string(),
@@ -496,10 +605,8 @@ pub fn run_rollback(cmd: &CommandRunner, selection: Option<&str>, reboot: bool) 
     }
 
     info!("[lvm-ab] Rolling back: default boot -> slot {}", target);
-    let mut new_state = state.clone();
-    new_state.active = target.clone();
-    write_state(cmd, &new_state)?;
-    activate_slot(cmd, &target, roothash)?;
+    let roothash = roothash.to_string();
+    point_boot_at(cmd, &state, &target, &roothash)?;
 
     info!(
         "[lvm-ab] Rollback staged. Reboot to activate slot {}.",
@@ -635,17 +742,60 @@ mod tests {
     #[test]
     fn state_roundtrips() {
         let s = sample_state();
-        let parsed = SlotState::from_conf(&s.to_conf());
+        let parsed = SlotState::from_conf(&s.to_conf()).unwrap();
         assert_eq!(parsed, s);
     }
 
     #[test]
     fn from_conf_defaults_and_ignores_comments() {
-        let s = SlotState::from_conf("# comment\nactive=B\nvg=vg1\nroothash_b=deadbeef\n");
+        let s = SlotState::from_conf("# comment\nactive=B\nvg=vg1\nroothash_b=deadbeef\n").unwrap();
         assert_eq!(s.active, "B");
         assert_eq!(s.vg, "vg1");
         assert_eq!(s.roothash_a, "");
         assert_eq!(s.roothash_b, "deadbeef");
+    }
+
+    /// A torn or truncated state file must not parse as "slot A, no VG" (H-4).
+    #[test]
+    fn from_conf_rejects_torn_or_invalid_files() {
+        assert!(SlotState::from_conf("").is_err(), "empty file");
+        assert!(SlotState::from_conf("# deploytix immutable A/B slot pointer\nact").is_err());
+        assert!(SlotState::from_conf("active=B\n").is_err(), "no vg");
+        assert!(
+            SlotState::from_conf("active=C\nvg=vg0\n").is_err(),
+            "bad slot"
+        );
+        assert!(SlotState::from_conf("active=A\nvg=vg0\nroothash_a=zz\n").is_err());
+        assert_eq!(
+            SlotState::from_conf("active=b\nvg=vg0\n").unwrap().active,
+            "B",
+            "slot letter is case-insensitive"
+        );
+    }
+
+    #[test]
+    fn write_state_is_atomic_and_round_trips() {
+        let dir = std::env::temp_dir().join(format!("dtx-slots-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("deploytix-slots.conf");
+        std::fs::write(&path, "garbage").unwrap();
+        write_state_to(&path, &sample_state()).unwrap();
+        let back = SlotState::from_conf(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(back, sample_state());
+        // No temp file left behind.
+        let leftovers: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().collect();
+        assert_eq!(leftovers.len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn parses_the_running_roothash_from_the_cmdline() {
+        assert_eq!(
+            parse_roothash("deploytix.slot=A deploytix.roothash=abc123 ro"),
+            Some("abc123".to_string())
+        );
+        assert_eq!(parse_roothash("deploytix.roothash=not-hex"), None);
+        assert_eq!(parse_roothash("ro quiet"), None);
     }
 
     #[test]

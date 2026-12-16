@@ -100,10 +100,19 @@ What it does (active = A → target = B):
    pacman's questions go to the user, as on the btrfs backend (see
    `IMMUTABLE_SYSTEM.md`, *Updating*).
 3. Freezes the slot and `veritysetup format`s a fresh hash tree → new root hash.
-4. Records the hash + `active=B` in the slot-state file and repoints the boot
-   pointer. **Reboot to activate.**
+4. Repoints the boot pointer (grub.cfg first), then records the hash +
+   `active=B` in the slot-state file, which is replaced atomically
+   (temp file + rename). **Reboot to activate.**
 5. On any failure, the half-built slot is abandoned and the running slot + boot
    pointer are left untouched.
+
+When a second update composes onto a slot already staged this session (running
+A, staged B), boot is first pointed back at A, and only pointed at B again once
+B has been resealed. A crash while B is mounted read-write therefore boots A,
+not an unsealed B. If that repoint fails, the update stops before touching B.
+
+`update` and `rollback` take the same lock (`/run/deploytix-update.lock`), so a
+rollback cannot flip the pointer while an update is rewriting a slot.
 
 ---
 
