@@ -170,8 +170,7 @@ fn preseed_wifi_networkmanager(
 
     let basename = nm_profile_basename(ssid);
     let path = format!("{}/{}.nmconnection", conn_dir, basename);
-    fs::write(&path, profile)?;
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+    crate::utils::secret::write_private(&path, profile)?;
 
     info!(
         "Wi-Fi profile written to /etc/NetworkManager/system-connections/{}.nmconnection",
@@ -210,8 +209,7 @@ fn preseed_wifi_iwd(install_root: &str, ssid: &str, password: Option<&str>) -> R
     };
 
     let path = format!("{}/{}.{}", iwd_dir, file_stem, extension);
-    fs::write(&path, content)?;
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+    crate::utils::secret::write_private(&path, content)?;
 
     info!(
         "Wi-Fi network file written to /var/lib/iwd/{}.{}",

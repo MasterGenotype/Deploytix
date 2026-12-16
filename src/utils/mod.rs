@@ -10,6 +10,7 @@ pub mod idle;
 pub mod interactive;
 pub mod paths;
 pub mod prompt;
+pub mod secret;
 pub mod signal;
 pub mod single_instance;
 pub mod user;

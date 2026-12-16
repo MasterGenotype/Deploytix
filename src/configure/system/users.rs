@@ -4,7 +4,7 @@ use crate::config::DeploymentConfig;
 use crate::utils::command::CommandRunner;
 use crate::utils::error::Result;
 use std::fs;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::MetadataExt;
 use tracing::info;
 
 /// Create user account
@@ -44,14 +44,7 @@ pub fn create_user(
     // Set password using chpasswd, passing credentials via a temp file to
     // avoid shell injection when the password contains single quotes or
     // other shell metacharacters.
-    let temp_path = format!("{}/var/tmp/.deploytix_chpasswd", install_root);
-    fs::write(&temp_path, format!("{}:{}\n", username, password))?;
-    let mut perms = fs::metadata(&temp_path)?.permissions();
-    perms.set_mode(0o600);
-    fs::set_permissions(&temp_path, perms)?;
-    let result = cmd.run_in_chroot(install_root, "chpasswd < /var/tmp/.deploytix_chpasswd");
-    let _ = fs::remove_file(&temp_path);
-    result?;
+    run_chpasswd(cmd, install_root, username, password)?;
 
     // Configure sudoers if user should be sudoer
     if config.user.sudoer {
@@ -65,6 +58,22 @@ pub fn create_user(
     configure_bashrc_path(install_root, username)?;
 
     info!("User {} created successfully", username);
+    Ok(())
+}
+
+/// Set `user`'s password with chpasswd inside the target.
+///
+/// The `user:password` line goes through a file rather than the shell
+/// command line, so quotes and metacharacters in the password are inert. The
+/// file is created 0600 from the start (it used to be written world-readable
+/// and chmodded afterwards) and removed whether or not chpasswd succeeds.
+fn run_chpasswd(cmd: &CommandRunner, install_root: &str, user: &str, password: &str) -> Result<()> {
+    let temp_path = format!("{}/var/tmp/.deploytix_chpasswd", install_root);
+    let _ = fs::remove_file(&temp_path);
+    crate::utils::secret::write_private(&temp_path, format!("{}:{}\n", user, password))?;
+    let result = cmd.run_in_chroot(install_root, "chpasswd < /var/tmp/.deploytix_chpasswd");
+    let _ = fs::remove_file(&temp_path);
+    result?;
     Ok(())
 }
 
@@ -218,15 +227,7 @@ pub fn set_root_password(cmd: &CommandRunner, password: &str, install_root: &str
         return Ok(());
     }
 
-    // Pass credentials via a temp file to avoid shell injection.
-    let temp_path = format!("{}/var/tmp/.deploytix_chpasswd", install_root);
-    fs::write(&temp_path, format!("root:{}\n", password))?;
-    let mut perms = fs::metadata(&temp_path)?.permissions();
-    perms.set_mode(0o600);
-    fs::set_permissions(&temp_path, perms)?;
-    let result = cmd.run_in_chroot(install_root, "chpasswd < /var/tmp/.deploytix_chpasswd");
-    let _ = fs::remove_file(&temp_path);
-    result?;
+    run_chpasswd(cmd, install_root, "root", password)?;
 
     Ok(())
 }

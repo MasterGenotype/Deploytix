@@ -132,6 +132,7 @@ impl DeploytixGui {
                 environment: self.packages.desktop_env.clone(),
                 display_manager: self.packages.display_manager,
             },
+            secrets_redacted: false,
             packages: PackagesConfig {
                 install_yay: self.packages.install_yay,
                 install_warp_terminal: self.packages.install_warp_terminal,
@@ -178,19 +179,24 @@ impl DeploytixGui {
 
     fn save_config(&mut self) {
         let config = self.build_config();
-        match toml::to_string_pretty(&config) {
-            Ok(content) => match std::fs::write(&self.install.save_config_path, &content) {
-                Ok(()) => {
-                    self.install.save_config_status = Some((
-                        format!("\u{2713} Saved to {}", self.install.save_config_path),
-                        false,
-                    ));
+        // Secrets are left out of saved configs and the file is owner-only;
+        // `deploytix install -c` asks for the passwords again.
+        match config.to_saved_toml() {
+            Ok(content) => {
+                match crate::utils::secret::write_private(&self.install.save_config_path, &content)
+                {
+                    Ok(()) => {
+                        self.install.save_config_status = Some((
+                            format!("\u{2713} Saved to {}", self.install.save_config_path),
+                            false,
+                        ));
+                    }
+                    Err(e) => {
+                        self.install.save_config_status =
+                            Some((format!("\u{2717} Write failed: {}", e), true));
+                    }
                 }
-                Err(e) => {
-                    self.install.save_config_status =
-                        Some((format!("\u{2717} Write failed: {}", e), true));
-                }
-            },
+            }
             Err(e) => {
                 self.install.save_config_status =
                     Some((format!("\u{2717} Serialization failed: {}", e), true));
