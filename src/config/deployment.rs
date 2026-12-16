@@ -73,7 +73,7 @@ impl CustomPartitionEntry {
 ///
 /// Everything here is opt-in and defaults off, so an ordinary install is
 /// unaffected.
-#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RecoveryConfig {
     /// Reuse the existing `/home` volume instead of recreating it.
     ///
@@ -96,6 +96,20 @@ pub struct RecoveryConfig {
     /// keyfile is rejected.
     #[serde(default = "default_true")]
     pub allow_passphrase_fallback: bool,
+}
+
+// Written by hand so an absent `[disk.recovery]` table means the same as an
+// empty one: `allow_passphrase_fallback` defaults to true either way. The
+// derived Default gave false, so `--reuse-home` on a config with no table
+// failed validation with "needs home_keyfile or allow_passphrase_fallback".
+impl Default for RecoveryConfig {
+    fn default() -> Self {
+        Self {
+            reuse_home: false,
+            home_keyfile: None,
+            allow_passphrase_fallback: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2519,6 +2533,14 @@ mod tests {
     }
 
     // ── Recovery install validation ──────────────────────────────────────
+
+    #[test]
+    fn absent_recovery_table_allows_passphrase_fallback() {
+        // An absent table and an empty one must mean the same thing.
+        assert!(RecoveryConfig::default().allow_passphrase_fallback);
+        let empty: RecoveryConfig = toml::from_str("").unwrap();
+        assert_eq!(empty, RecoveryConfig::default());
+    }
 
     fn recovery_config() -> DeploymentConfig {
         let mut cfg = DeploymentConfig::sample();
