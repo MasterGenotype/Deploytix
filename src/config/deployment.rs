@@ -1710,6 +1710,32 @@ impl DeploymentConfig {
                 "Username cannot contain spaces".to_string(),
             ));
         }
+        // The username and groups reach root shell command lines (useradd,
+        // groupadd, `sudo -u`, home paths), so they must be plain account
+        // names, not just "non-empty without spaces".
+        if !crate::utils::shell::is_valid_account_name(&self.user.name) {
+            return Err(DeploytixError::ValidationError(format!(
+                "Username '{}' is not valid: use lowercase letters, digits, '_' and '-', \
+                 starting with a letter or '_', at most 32 characters",
+                self.user.name
+            )));
+        }
+        if self.user.name == "root" {
+            return Err(DeploytixError::ValidationError(
+                "Username cannot be root".to_string(),
+            ));
+        }
+        if let Some(bad) = self
+            .user
+            .groups
+            .iter()
+            .find(|g| !crate::utils::shell::is_valid_account_name(g))
+        {
+            return Err(DeploytixError::ValidationError(format!(
+                "Group '{}' is not a valid group name",
+                bad
+            )));
+        }
 
         // Validate password. A saved (redacted) config has none on purpose;
         // `install -c` prompts for it before validating again.

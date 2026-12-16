@@ -124,16 +124,16 @@ fn build_useradd_command(
     groups_str: &str,
     existing: Option<HomeOwnership>,
 ) -> String {
+    // Validation already restricts these to plain account names; quoting is
+    // the second line of defence for the root shell this runs in.
+    let user = crate::utils::shell::quote(username);
+    let groups = crate::utils::shell::quote(groups_str);
     match existing {
         Some(HomeOwnership { uid, gid }) => format!(
-            "groupadd -g {gid} {username} 2>/dev/null || true; \
-             useradd -M -u {uid} -g {gid} -G {groups} -s /bin/bash {username}",
-            gid = gid,
-            uid = uid,
-            groups = groups_str,
-            username = username,
+            "groupadd -g {gid} {user} 2>/dev/null || true; \
+             useradd -M -u {uid} -g {gid} -G {groups} -s /bin/bash {user}",
         ),
-        None => format!("useradd -m -G {} -s /bin/bash {}", groups_str, username),
+        None => format!("useradd -m -G {groups} -s /bin/bash {user}"),
     }
 }
 
