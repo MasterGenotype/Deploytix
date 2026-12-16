@@ -882,6 +882,7 @@ fn cmd_rehearse(
             let mut config = DeploymentConfig::from_file(config_path)?;
             config.prompt_for_redacted_secrets()?;
             config.validate()?;
+            deploytix::rehearsal::rehearsal_preflight(&config)?;
             eprintln!(
                 "⚠  REHEARSAL MODE: this will write to {} for real, then WIPE the disk.",
                 config.disk.device
