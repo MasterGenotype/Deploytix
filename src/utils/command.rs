@@ -53,6 +53,52 @@ pub fn run_command(program: &str, args: &[&str]) -> Result<Output> {
     Ok(output)
 }
 
+/// Execute a command with `input` on its stdin and return the output.
+///
+/// Like [`run_command`]: a non-zero exit is a `CommandFailed` carrying
+/// stderr. The input is written from a separate thread so a program that
+/// writes a lot of output before reading all of its input cannot deadlock.
+pub fn run_command_with_stdin(program: &str, args: &[&str], input: &[u8]) -> Result<Output> {
+    use std::io::Write;
+    debug!("Running: {} {} (with stdin)", program, args.join(" "));
+
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                DeploytixError::CommandNotFound(program.to_string())
+            } else {
+                DeploytixError::Io(e)
+            }
+        })?;
+    let mut stdin = child.stdin.take().expect("stdin is piped");
+    let input = input.to_vec();
+    let writer = std::thread::spawn(move || stdin.write_all(&input));
+    let output = child.wait_with_output()?;
+    // A program that exits without reading all its input closes the pipe;
+    // its exit status, not the broken pipe, is what reports that.
+    let _ = writer.join();
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+        warn!(
+            "Command failed: {} {}\n  stderr: {}",
+            program,
+            args.join(" "),
+            stderr.trim()
+        );
+        return Err(DeploytixError::CommandFailed {
+            command: format!("{} {}", program, args.join(" ")),
+            stderr,
+        });
+    }
+    Ok(output)
+}
+
 /// Check if a command exists in PATH
 pub fn command_exists(program: &str) -> bool {
     Command::new("which")
@@ -321,6 +367,39 @@ impl CommandRunner {
         }
     }
 
+    /// Run `program` with `input` fed to its stdin, through the same dry-run,
+    /// interrupt and recording paths as [`CommandRunner::run`]. Used for
+    /// sfdisk scripts, which no longer go through a scratch file.
+    pub fn run_with_stdin(
+        &self,
+        program: &str,
+        args: &[&str],
+        input: &str,
+    ) -> Result<Option<Output>> {
+        if crate::utils::signal::is_interrupted() {
+            return Err(DeploytixError::Interrupted);
+        }
+        if self.dry_run {
+            log_dry_run(program, args);
+            for line in input.lines() {
+                println!("    < {}", line);
+            }
+            return Ok(None);
+        }
+        let cmd_str = format!("{} {} <<stdin", program, args.join(" "));
+        let start = Instant::now();
+        match run_command_with_stdin(program, args, input.as_bytes()) {
+            Ok(output) => {
+                self.record(&cmd_str, &output, start.elapsed());
+                Ok(Some(output))
+            }
+            Err(e) => {
+                self.record_err(&cmd_str, &e, start.elapsed());
+                Err(e)
+            }
+        }
+    }
+
     pub fn run_in_chroot(&self, chroot_path: &str, command: &str) -> Result<Option<Output>> {
         if crate::utils::signal::is_interrupted() {
             return Err(DeploytixError::Interrupted);
@@ -475,6 +554,22 @@ impl CommandRunner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stdin_reaches_the_program() {
+        let out = CommandRunner::new(false)
+            .run_with_stdin("sh", &["-c", "cat"], "label: gpt\n")
+            .unwrap()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "label: gpt\n");
+        assert!(CommandRunner::new(false)
+            .run_with_stdin("sh", &["-c", "cat >/dev/null; exit 3"], "x")
+            .is_err());
+        assert!(CommandRunner::new(true)
+            .run_with_stdin("sfdisk", &["/dev/null"], "x")
+            .unwrap()
+            .is_none());
+    }
 
     /// Runs the "chroot" command on this machine, so the pacman path can be
     /// exercised end to end without a target root.

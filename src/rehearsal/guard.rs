@@ -73,23 +73,24 @@ impl DiskWipeGuard {
         }
 
         // 4. Write blank GPT
-        let script = "label: gpt\n";
-        let script_path = crate::utils::paths::runtime_path("rehearsal_wipe");
-        let script_path = script_path.as_str();
-        if fs::write(script_path, script).is_ok() {
+        // Script on stdin: no scratch file at a fixed path.
+        {
             let ok = Command::new("sfdisk")
                 .arg(device)
-                .stdin(
-                    fs::File::open(script_path)
-                        .unwrap_or_else(|_| fs::File::open("/dev/null").unwrap()),
-                )
+                .stdin(Stdio::piped())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
-                .status()
+                .spawn()
+                .and_then(|mut child| {
+                    use std::io::Write;
+                    if let Some(mut stdin) = child.stdin.take() {
+                        let _ = stdin.write_all(b"label: gpt\n");
+                    }
+                    child.wait()
+                })
                 .map(|s| s.success())
                 .unwrap_or(false);
 
-            let _ = fs::remove_file(script_path);
             if !ok {
                 warn!("DiskWipeGuard: sfdisk blank-GPT failed, trying fdisk");
                 // Fallback

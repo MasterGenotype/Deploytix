@@ -273,23 +273,10 @@ impl Cleaner {
         // Wipe filesystem signatures
         self.cmd.run("wipefs", &["-a", device])?;
 
-        // Create blank GPT
-        // Using sfdisk to write empty GPT
-        let script = "label: gpt\n";
-        let script_path = crate::utils::paths::runtime_path("wipe_script");
-        let script_path = script_path.as_str();
-        fs::write(script_path, script)?;
-
-        let sfdisk = std::process::Command::new("sfdisk")
-            .arg(device)
-            .stdin(fs::File::open(script_path)?)
-            .output();
-
-        let _ = fs::remove_file(script_path);
-
-        let sfdisk_err = match sfdisk {
-            Ok(out) if out.status.success() => None,
-            Ok(out) => Some(String::from_utf8_lossy(&out.stderr).trim().to_string()),
+        // Create blank GPT, the sfdisk script on stdin (no scratch file).
+        let sfdisk_err = match self.cmd.run_with_stdin("sfdisk", &[device], "label: gpt\n") {
+            Ok(_) => None,
+            Err(DeploytixError::CommandFailed { stderr, .. }) => Some(stderr.trim().to_string()),
             Err(e) => Some(e.to_string()),
         };
         if let Some(sfdisk_err) = sfdisk_err {
