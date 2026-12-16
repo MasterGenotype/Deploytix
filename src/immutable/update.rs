@@ -220,6 +220,27 @@ pub fn classify_args(extra: &[String]) -> (Vec<String>, Vec<String>) {
     (files, names)
 }
 
+/// Refuse repo targets that are not plain package names (optionally
+/// `repo/name`). They are joined into a root shell command, so `x; cmd`
+/// must never get that far.
+pub fn validate_repo_names(names: &[String]) -> Result<()> {
+    for n in names {
+        let ok = match n.split_once('/') {
+            Some((repo, pkg)) => {
+                crate::aur::rpc::is_valid_package_name(repo)
+                    && crate::aur::rpc::is_valid_package_name(pkg)
+            }
+            None => crate::aur::rpc::is_valid_package_name(n),
+        };
+        if !ok {
+            return Err(DeploytixError::ConfigError(format!(
+                "'{n}' is not a valid package name"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Build the ordered pacman invocation(s) for a transaction. `staged_files` are
 /// absolute paths valid *inside the chroot*; `names` are repo package names.
 ///
@@ -246,20 +267,21 @@ pub fn classify_args(extra: &[String]) -> (Vec<String>, Vec<String>) {
 /// questions (a `Color` line in pacman.conf would otherwise add them), and
 /// `--noprogressbar` keeps the transcript to lines.
 pub fn pacman_cmds(staged_files: &[String], names: &[String], upgrade: bool) -> Vec<String> {
+    use crate::utils::shell::{quote, quote_all};
     const PACMAN: &str = "pacman --noprogressbar --color never";
     let mut cmds = Vec::new();
     if upgrade || (staged_files.is_empty() && names.is_empty()) {
         let mut c = format!("{PACMAN} -Syu");
         for n in names {
             c.push(' ');
-            c.push_str(n);
+            c.push_str(&quote(n));
         }
         cmds.push(c);
     } else if !names.is_empty() {
-        cmds.push(format!("{PACMAN} -S {}", names.join(" ")));
+        cmds.push(format!("{PACMAN} -S {}", quote_all(names)));
     }
     if !staged_files.is_empty() {
-        cmds.push(format!("{PACMAN} -U {}", staged_files.join(" ")));
+        cmds.push(format!("{PACMAN} -U {}", quote_all(staged_files)));
     }
     cmds
 }
@@ -677,6 +699,7 @@ pub fn run_update(
     opts: &UpdateOptions,
 ) -> Result<()> {
     let (local_files, repo_names) = classify_args(extra_packages);
+    validate_repo_names(&repo_names)?;
     let mut request = history::Request::classify(&repo_names, &local_files);
     let requested: Vec<String> = extra_packages.to_vec();
     // `--aur` rebuilds against upgraded libraries, so it upgrades the system;
@@ -723,6 +746,35 @@ pub fn run_update(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ── package names never reach the shell raw (N-5) ───────────────────────
+
+    #[test]
+    fn repo_names_are_validated() {
+        let ok: Vec<String> = ["firefox", "extra/foo", "lib32-mesa", "gtk+3"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        validate_repo_names(&ok).unwrap();
+        for bad in ["x; id", "$(id)", "a b", "-x", "a/b/c", "`id`"] {
+            assert!(validate_repo_names(&[bad.to_string()]).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn pacman_cmds_quote_their_targets() {
+        let cmds = pacman_cmds(
+            &["/var/tmp/a b.pkg.tar.zst".into()],
+            &["x;id".into()],
+            false,
+        );
+        assert!(cmds[0].ends_with("-S 'x;id'"), "{}", cmds[0]);
+        assert!(
+            cmds[1].ends_with("-U '/var/tmp/a b.pkg.tar.zst'"),
+            "{}",
+            cmds[1]
+        );
+    }
 
     fn devices() -> ImmutableDevices {
         ImmutableDevices {

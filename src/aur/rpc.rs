@@ -67,7 +67,18 @@ pub struct CurlGet;
 impl HttpGet for CurlGet {
     fn get(&self, url: &str) -> Result<String> {
         debug!("aur rpc: GET {url}");
+        // Redirects may only go to HTTPS: a downgrade to plain HTTP is how a
+        // hostile response (package names, .SRCINFO) would get in. An https://
+        // URL is also pinned to HTTPS itself; a plain-http base URL is only
+        // ever a deliberate local one (the loopback test below).
+        let proto: &[&str] = if url.starts_with("https://") {
+            &["--proto", "=https"]
+        } else {
+            &[]
+        };
         let output = Command::new("curl")
+            .args(proto)
+            .args(["--proto-redir", "=https"])
             .args([
                 "-fsSL",
                 "--connect-timeout",
@@ -240,9 +251,12 @@ pub fn parse_search_response(body: &str) -> Result<Vec<SearchHit>> {
         });
     }
 
+    // The names end up in a root shell when the user installs a hit, so a
+    // name the AUR would never issue (or a tampered response) is dropped here.
     Ok(parsed
         .results
         .into_iter()
+        .filter(|r| is_valid_package_name(&r.name))
         .map(|r| SearchHit {
             name: r.name,
             version: r.version,
@@ -387,6 +401,16 @@ pub fn parse_info_response(body: &str) -> Result<Vec<Package>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_hits_with_unsafe_names_are_dropped() {
+        let body = r#"{"version":5,"type":"search","resultcount":2,"results":[
+            {"Name":"good-pkg","Version":"1-1","NumVotes":1,"Popularity":0.1},
+            {"Name":"x; rm -rf /","Version":"1-1","NumVotes":1,"Popularity":0.1}]}"#;
+        let hits = parse_search_response(body).unwrap();
+        let names: Vec<_> = hits.iter().map(|h| h.name.as_str()).collect();
+        assert_eq!(names, vec!["good-pkg"]);
+    }
     use std::sync::Mutex;
 
     /// Answers with canned bodies and records the URLs it was asked for.

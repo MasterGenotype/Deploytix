@@ -109,7 +109,9 @@ impl AurHelper {
     /// `build_user` is ignored for a root-run helper.
     pub fn install_cmd(self, build_user: &str, env_prefix: &str, packages: &[String]) -> String {
         let flags = self.noninteractive_flags().join(" ");
-        let targets = packages.join(" ");
+        // Callers validate names, but these come from AUR search JSON in the
+        // GUI and run in a root shell: quote them regardless.
+        let targets = crate::utils::shell::quote_all(packages);
         let core = format!(
             "{env}{bin} {flag} {flags} {targets}",
             env = env_prefix,
@@ -124,7 +126,10 @@ impl AurHelper {
             // `env` carries the assignments across the privilege boundary:
             // sudo resets the environment, so a bare prefix outside `sudo -u`
             // would be dropped before makepkg ever sees it.
-            format!("sudo -u {build_user} env {core}")
+            format!(
+                "sudo -u {} env {core}",
+                crate::utils::shell::quote(build_user)
+            )
         }
     }
 }
@@ -174,6 +179,15 @@ pub fn preferred(detected: &[AurHelper]) -> Option<AurHelper> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn install_cmd_quotes_every_target() {
+        for helper in [AurHelper::Paru, AurHelper::Yay] {
+            let c = helper.install_cmd("build", "", &["ok".into(), "x; id".into()]);
+            assert!(c.contains(" ok 'x; id'"), "{c}");
+            assert!(!c.contains(" x; id"), "{c}");
+        }
+    }
 
     #[test]
     fn paru_outranks_yay() {

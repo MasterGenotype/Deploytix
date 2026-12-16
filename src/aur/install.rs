@@ -107,6 +107,14 @@ pub fn run_aur_install(
             "no AUR packages given".to_string(),
         ));
     }
+    if let Some(bad) = packages
+        .iter()
+        .find(|p| !crate::aur::rpc::is_valid_package_name(p))
+    {
+        return Err(DeploytixError::ConfigError(format!(
+            "'{bad}' is not a valid AUR package name"
+        )));
+    }
     if let Some(reason) = refusal_reason(cap, crate::immutable::lvm_ab::detect()) {
         return Err(DeploytixError::ConfigError(reason));
     }

@@ -375,6 +375,8 @@ pub fn run_update(
             crate::aur::install::LVM_AB_REFUSAL.to_string(),
         ));
     }
+    // Before anything is touched: names end up in a root shell.
+    update::validate_repo_names(&update::classify_args(extra_packages).1)?;
     let _lock = update::acquire_update_lock(cmd)?;
     let mut state = read_state()?;
     let vg = state.vg.clone();
