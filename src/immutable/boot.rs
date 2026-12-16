@@ -237,6 +237,17 @@ pub fn current_boot_pointer() -> String {
         .unwrap_or_else(|| crate::immutable::ROOT_SUBVOL.to_string())
 }
 
+/// The boot target named by `/boot/grub/grub.cfg` alone, if any.
+///
+/// Used after a failed activation to tell whether the boot config was already
+/// rewritten to the new set before the failure: if it was, deleting that set
+/// would leave the next boot pointing at nothing.
+pub fn grub_cfg_pointer() -> Option<String> {
+    std::fs::read_to_string(GRUB_CFG)
+        .ok()
+        .and_then(|text| first_pointer(&text))
+}
+
 /// The first `rootflags=subvol=` value in a grub template or grub.cfg — the
 /// default entry; later grub.cfg entries are grub-btrfs snapshots. Ends at a
 /// whitespace or quote, matching the `[^ "]*` that [`set_pointer_sed`] rewrites.

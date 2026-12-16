@@ -606,8 +606,38 @@ where
         let _ = std::fs::remove_dir_all(PKG_STAGE_DIR);
     }
 
-    // Best-effort history entry, written for failures too — a failed
-    // transaction is exactly what a user wants to look at afterwards.
+    // Activate only a transaction that succeeded. `id` is the newest set by
+    // construction (ids are epoch seconds), so this is always a step forward,
+    // never back onto an older one.
+    let root_subvol = snapshot::set_root_subvol(&id);
+    let result = result
+        .and_then(|changes| boot::activate_target(cmd, &devices, &root_subvol).map(|()| changes));
+
+    // On failure, discard the set — unless the boot config already names it
+    // (an activation that failed after grub.cfg was rewritten, e.g. while
+    // rebuilding a signed EFI binary): deleting it then would leave the next
+    // boot pointing at a set that no longer exists.
+    let mut kept_note = None;
+    if result.is_err() {
+        if !cmd.is_dry_run() && boot::grub_cfg_pointer().as_deref() == Some(root_subvol.as_str()) {
+            warn!(
+                "[immutable] Activation failed after the boot config was already pointed at \
+                 set {}; keeping it so the next boot has a target. Run `deploytix rollback` \
+                 to go back to {}.",
+                id, running
+            );
+            kept_note = Some(format!(
+                " (set {id} was kept: the boot config already points at it)"
+            ));
+        } else {
+            warn!("[immutable] Transaction failed; discarding set {}", id);
+            let _ = snapshot::delete_set(cmd, &devices, &id);
+        }
+    }
+
+    // Best-effort history entry with the real outcome, written after
+    // activation and for failures too — a failed transaction is exactly what
+    // a user wants to look at afterwards.
     if !cmd.is_dry_run() {
         history::write_record(&history::UpdateRecord {
             started_at,
@@ -618,44 +648,41 @@ where
             request,
             outcome: match &result {
                 Ok(_) => history::Outcome::Succeeded,
-                Err(e) => history::Outcome::Failed(e.to_string()),
+                Err(e) => {
+                    history::Outcome::Failed(format!("{e}{}", kept_note.as_deref().unwrap_or("")))
+                }
             },
             changes: result.as_ref().ok().cloned().unwrap_or_default(),
         });
     }
 
-    match result {
-        Ok(_) => {
-            // `id` is the newest set by construction (ids are epoch seconds),
-            // so this is always a step forward, never back onto an older one.
-            boot::activate_target(cmd, &devices, &snapshot::set_root_subvol(&id))?;
-            // `running` was captured before the activation above: reading the
-            // boot pointer here would return the set we just staged, leaving
-            // the actually-booted set unprotected and eligible for deletion.
-            prune_sets(cmd, &devices, opts.keep_sets, &running, &id)?;
-            if composing {
-                info!(
-                    "[immutable] Ready. Set {} composes this update with the one already \
-                     staged ({}); reboot to activate it (rollback: `deploytix rollback`).",
-                    id, session.staged
-                );
-            } else {
-                info!(
-                    "[immutable] Ready. Reboot to activate set {} (rollback: `deploytix rollback`).",
-                    id
-                );
-            }
-            if opts.reboot {
-                cmd.run("reboot", &[])?;
-            }
-            Ok(())
-        }
-        Err(e) => {
-            warn!("[immutable] Transaction failed; discarding set {}", id);
-            let _ = snapshot::delete_set(cmd, &devices, &id);
-            Err(e)
-        }
+    result?;
+
+    // The new set is staged and will boot. Pruning old sets is housekeeping:
+    // a failure here must not be reported as a failed update (the GUI would
+    // then say the running system is unchanged about a set that will boot).
+    // `running` was captured before the activation: reading the boot pointer
+    // now would return the set just staged, leaving the actually-booted set
+    // unprotected and eligible for deletion.
+    if let Err(e) = prune_sets(cmd, &devices, opts.keep_sets, &running, &id) {
+        warn!("[immutable] Could not prune old sets: {}", e);
     }
+    if composing {
+        info!(
+            "[immutable] Ready. Set {} composes this update with the one already \
+             staged ({}); reboot to activate it (rollback: `deploytix rollback`).",
+            id, session.staged
+        );
+    } else {
+        info!(
+            "[immutable] Ready. Reboot to activate set {} (rollback: `deploytix rollback`).",
+            id
+        );
+    }
+    if opts.reboot {
+        cmd.run("reboot", &[])?;
+    }
+    Ok(())
 }
 
 /// The helper and build user an `--aur` update will build with, or why it
