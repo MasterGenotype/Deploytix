@@ -539,6 +539,8 @@ fn cmd_install(
 
     let mut config = config;
     recovery.apply(&mut config);
+    // A config written by "save config" has its passwords removed.
+    config.prompt_for_redacted_secrets()?;
 
     // Validate configuration
     config.validate()?;
@@ -877,8 +879,10 @@ fn cmd_rehearse(
 
     let op = match operation {
         None => {
-            let config = DeploymentConfig::from_file(config_path)?;
+            let mut config = DeploymentConfig::from_file(config_path)?;
+            config.prompt_for_redacted_secrets()?;
             config.validate()?;
+            deploytix::rehearsal::rehearsal_preflight(&config)?;
             eprintln!(
                 "⚠  REHEARSAL MODE: this will write to {} for real, then WIPE the disk.",
                 config.disk.device

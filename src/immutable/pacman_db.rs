@@ -53,7 +53,7 @@
 //! always did.
 
 use crate::utils::command::CommandRunner;
-use crate::utils::error::Result;
+use crate::utils::error::{DeploytixError, Result};
 use std::os::unix::fs::MetadataExt;
 use tracing::{info, warn};
 
@@ -193,16 +193,22 @@ pub fn create_and_bind(cmd: &CommandRunner, install_root: &str) -> Result<()> {
 /// Make `target` — a snapshot set or A/B slot mounted for a transaction — use
 /// its own database, migrating an older install on the way.
 ///
-/// Returns whether the target ended up with a per-image database. `false` means
-/// the transaction runs against the shared `/var/lib/pacman`, exactly as it did
-/// before this module existed, so a failure here degrades rather than breaks.
+/// Returns whether the target ended up with a per-image database. `Ok(false)`
+/// is only possible for a target that was never migrated and could not be
+/// seeded: the transaction then runs against the shared `/var/lib/pacman`,
+/// exactly as it did before this module existed.
+///
+/// Once a target is migrated (it already was, or the seed just succeeded),
+/// failing to put its own database in place is an **error**: pacman would
+/// otherwise write into the shared `/var/lib/pacman`, frozen since migration,
+/// and leave a set whose files don't match its own database.
 ///
 /// Ordering matters: seed while [`DB_MOUNT`] still shows the shared database,
 /// then bind, then record the entry in the set's own fstab.
-pub fn ensure_in_target(cmd: &CommandRunner, target: &str) -> bool {
+pub fn ensure_in_target(cmd: &CommandRunner, target: &str) -> Result<bool> {
     if cmd.is_dry_run() {
         println!("  [dry-run] Would give {target} its own pacman database at {DB_DIR}");
-        return true;
+        return Ok(true);
     }
 
     if !is_migrated(target) {
@@ -218,17 +224,22 @@ pub fn ensure_in_target(cmd: &CommandRunner, target: &str) -> bool {
                  roll back with the system.",
                 target, e
             );
-            return false;
+            return Ok(false);
         }
     }
 
     if let Err(e) = cmd.run("sh", &["-c", &bind_cmd(target)]) {
-        warn!(
-            "[immutable] Could not bind the per-image pacman database in {}: {}. \
-             This transaction will use the shared /var/lib/pacman.",
-            target, e
-        );
-        return false;
+        return Err(DeploytixError::MountError(format!(
+            "Could not bind the per-image pacman database in {target}: {e}. \
+             Refusing to run pacman against the shared /var/lib/pacman, which no \
+             longer matches this system."
+        )));
+    }
+    if !target_uses_own_db(target) {
+        return Err(DeploytixError::MountError(format!(
+            "The per-image pacman database in {target} is not in place after binding \
+             it. Refusing to run pacman against the shared /var/lib/pacman."
+        )));
     }
 
     add_fstab_entry(cmd, target);
@@ -238,7 +249,7 @@ pub fn ensure_in_target(cmd: &CommandRunner, target: &str) -> bool {
     // only annotates the running set, whose own `/usr` has no DB_DIR — which
     // `nofail` turns into a skipped mount rather than a failed `mount -a`.
     add_fstab_entry(cmd, "");
-    true
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -357,6 +368,6 @@ mod tests {
     fn dry_run_is_safe() {
         let cmd = CommandRunner::new(true);
         create_and_bind(&cmd, "/mnt").unwrap();
-        assert!(ensure_in_target(&cmd, "/run/deploytix-update/42"));
+        assert!(ensure_in_target(&cmd, "/run/deploytix-update/42").unwrap());
     }
 }

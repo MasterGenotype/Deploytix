@@ -147,12 +147,55 @@ pub fn run_rehearsal(op: RehearsalOp) -> RehearsalReport {
     }
 }
 
+/// Refuse rehearsals whose closing wipe would destroy something the user
+/// meant to keep.
+///
+/// - A recovery config (`disk.recovery.reuse_home`) adopts the existing HOME
+///   partition; the closing `wipefs -a` + blank GPT would then delete the
+///   partition entry that holds it, leaving the data unreachable and the real
+///   recovery install unable to find it (N-2).
+/// - A disk that is in use (mounted, swap, the live root) would be refused by
+///   the installer, but the wipe guard would still wipe it afterwards.
+pub fn rehearsal_preflight(config: &DeploymentConfig) -> crate::utils::error::Result<()> {
+    use crate::utils::error::DeploytixError;
+    if config.disk.recovery.reuse_home {
+        return Err(DeploytixError::ValidationError(
+            "refusing to rehearse a recovery config (disk.recovery.reuse_home = true): \
+             the rehearsal wipes the whole partition table afterwards, which would delete \
+             the HOME partition the recovery is meant to keep. Rehearse on a spare disk \
+             with reuse_home turned off, or validate the config with `deploytix validate`."
+                .to_string(),
+        ));
+    }
+    let users = crate::disk::detection::device_users(&config.disk.device);
+    if !users.is_empty() {
+        return Err(DeploytixError::DeviceMounted(format!(
+            "{} is in use and will not be rehearsed on (or wiped):\n  {}",
+            config.disk.device,
+            users.join("\n  ")
+        )));
+    }
+    Ok(())
+}
+
 /// Run the installer for real against the target disk, then wipe it.
 fn rehearse_install(
     config: DeploymentConfig,
     tx: Sender<OperationRecord>,
 ) -> (crate::utils::error::Result<()>, Restoration) {
     let device = config.disk.device.clone();
+
+    // Checks that must pass before the wipe guard is armed: once armed, the
+    // disk is wiped whatever the installer does, including when it refuses.
+    if let Err(e) = rehearsal_preflight(&config) {
+        return (
+            Err(e),
+            Restoration {
+                what: "Disk not touched",
+                ok: true,
+            },
+        );
+    }
 
     // RAII guard: no matter what happens below, the disk gets wiped.
     let mut wipe_guard = DiskWipeGuard::new(&device);
@@ -201,4 +244,30 @@ where
             ok,
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recovery_configs_are_never_rehearsed() {
+        let mut c = DeploymentConfig::sample();
+        c.disk.device = "/dev/deploytix-test-no-such-disk".into();
+        assert!(rehearsal_preflight(&c).is_ok());
+        c.disk.recovery.reuse_home = true;
+        let err = rehearsal_preflight(&c).unwrap_err().to_string();
+        assert!(err.contains("reuse_home"), "{err}");
+    }
+
+    #[test]
+    fn a_refused_rehearsal_never_arms_the_wipe() {
+        let mut c = DeploymentConfig::sample();
+        c.disk.device = "/dev/deploytix-test-no-such-disk".into();
+        c.disk.recovery.reuse_home = true;
+        let (tx, _rx) = mpsc::channel();
+        let (result, restoration) = rehearse_install(c, tx);
+        assert!(result.is_err());
+        assert_eq!(restoration.what, "Disk not touched");
+    }
 }

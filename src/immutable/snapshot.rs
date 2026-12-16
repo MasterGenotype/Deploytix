@@ -116,11 +116,33 @@ impl SubvolSet {
 
 /// Allocate a fresh, sortable set id (seconds since the Unix epoch).
 pub fn new_set_id() -> String {
-    let secs = SystemTime::now()
+    now_secs().to_string()
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
-        .unwrap_or(0);
-    secs.to_string()
+        .unwrap_or(0)
+}
+
+/// The id for a new set: the current time, bumped past every id already on
+/// disk (`existing`, complete sets and leftovers alike).
+///
+/// Bumping past the highest rather than just skipping taken ids keeps "the
+/// newest set has the highest id" true after a backwards clock step, which
+/// activation and pruning rely on; and it never hands out the id of a set
+/// directory that already exists, where a snapshot would nest inside it and a
+/// failed transaction's discard would then delete that set.
+pub fn next_set_id(now: u64, existing: &[String]) -> String {
+    let highest = existing
+        .iter()
+        .filter_map(|id| id.parse::<u64>().ok())
+        .max();
+    match highest {
+        Some(h) if h >= now => (h + 1).to_string(),
+        _ => now.to_string(),
+    }
 }
 
 /// Wrap `body` so it runs with `device`'s filesystem root (subvolid=5) mounted
@@ -148,7 +170,7 @@ fn with_fs_root(device: &str, id: &str, body: &str) -> String {
 fn root_fs_snapshot_body(source: &SubvolSet, readonly: bool) -> String {
     let ro = if readonly { " -r" } else { "" };
     format!(
-        "mkdir -p \"$m/{SETS_DIR}/$id\" && \
+        "mkdir -p \"$m/{SETS_DIR}\" && mkdir \"$m/{SETS_DIR}/$id\" && \
          btrfs subvolume snapshot{ro} \"$m/{src_root}\" \"$m/{SETS_DIR}/$id/root\" && \
          btrfs subvolume snapshot{ro} \"$m/{src_etc}\" \"$m/{SETS_DIR}/$id/etc\"",
         ro = ro,
@@ -158,11 +180,20 @@ fn root_fs_snapshot_body(source: &SubvolSet, readonly: bool) -> String {
 }
 
 /// Shell body that snapshots `source`'s `/usr` into a set on the usr filesystem.
-fn usr_fs_snapshot_body(source: &SubvolSet, readonly: bool) -> String {
+///
+/// `make_dir` is false when the usr filesystem is the root filesystem, where
+/// the root body has already made the set's directory.
+fn usr_fs_snapshot_body(source: &SubvolSet, readonly: bool, make_dir: bool) -> String {
     let ro = if readonly { " -r" } else { "" };
+    // Plain `mkdir`, never `-p`: an id whose directory already exists must
+    // fail here rather than snapshot into another set.
+    let mkdir = if make_dir {
+        format!("mkdir -p \"$m/{SETS_DIR}\" && mkdir \"$m/{SETS_DIR}/$id\" && ")
+    } else {
+        String::new()
+    };
     format!(
-        "mkdir -p \"$m/{SETS_DIR}/$id\" && \
-         btrfs subvolume snapshot{ro} \"$m/{src_usr}\" \"$m/{SETS_DIR}/$id/usr\"",
+        "{mkdir}btrfs subvolume snapshot{ro} \"$m/{src_usr}\" \"$m/{SETS_DIR}/$id/usr\"",
         ro = ro,
         src_usr = source.usr,
     )
@@ -198,13 +229,16 @@ fn create_set_bodies<'a>(
         let body = format!(
             "{} && {}",
             root_fs_snapshot_body(source, readonly),
-            usr_fs_snapshot_body(source, readonly)
+            usr_fs_snapshot_body(source, readonly, false)
         );
         vec![(&devices.root_fs, body)]
     } else {
         vec![
             (&devices.root_fs, root_fs_snapshot_body(source, readonly)),
-            (&devices.usr_fs, usr_fs_snapshot_body(source, readonly)),
+            (
+                &devices.usr_fs,
+                usr_fs_snapshot_body(source, readonly, true),
+            ),
         ]
     }
 }
@@ -291,7 +325,11 @@ pub fn create_set(
     source: &SubvolSet,
     readonly: bool,
 ) -> Result<String> {
-    let id = new_set_id();
+    let id = if cmd.is_dry_run() {
+        new_set_id()
+    } else {
+        next_set_id(now_secs(), &all_set_dirs(cmd, devices)?)
+    };
     info!(
         "[immutable] Creating {} snapshot set {} from {}",
         if readonly { "read-only" } else { "writable" },
@@ -306,6 +344,15 @@ pub fn create_set(
         Ok(())
     })();
     if let Err(e) = created {
+        if e.to_string().contains("File exists") {
+            // The id was free when chosen, so something else made the
+            // directory since: it is not ours to delete.
+            warn!(
+                "[immutable] Set directory {} already exists; leaving it alone",
+                id
+            );
+            return Err(e);
+        }
         warn!(
             "[immutable] Creating set {} failed; removing what it made",
             id
@@ -359,13 +406,19 @@ pub fn list_leftovers(cmd: &CommandRunner, devices: &ImmutableDevices) -> Result
         return Ok(Vec::new());
     }
     let complete = list_sets(cmd, &devices.root_fs)?;
+    let mut dirs = all_set_dirs(cmd, devices)?;
+    dirs.retain(|id| !complete.contains(id));
+    Ok(dirs)
+}
+
+/// Ids of every set directory on either filesystem, complete or not.
+fn all_set_dirs(cmd: &CommandRunner, devices: &ImmutableDevices) -> Result<Vec<String>> {
     let mut dirs = list_ids(cmd, &devices.root_fs, &list_dirs_body())?;
     if !devices.usr_on_root() {
         dirs.extend(list_ids(cmd, &devices.usr_fs, &list_dirs_body())?);
     }
     dirs.sort();
     dirs.dedup();
-    dirs.retain(|id| !complete.contains(id));
     Ok(dirs)
 }
 
@@ -434,6 +487,67 @@ mod tests {
         {
             assert!(status.success(), "not valid shell:\n{script}");
         }
+    }
+
+    #[test]
+    fn a_new_set_id_never_reuses_or_goes_below_an_existing_one() {
+        let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(next_set_id(500, &ids(&["100", "200"])), "500");
+        // Same second as an existing set: bumped.
+        assert_eq!(next_set_id(500, &ids(&["100", "500"])), "501");
+        // Clock stepped backwards: still newer than every set on disk.
+        assert_eq!(next_set_id(300, &ids(&["100", "900"])), "901");
+        // Non-numeric directories are ignored.
+        assert_eq!(next_set_id(300, &ids(&["junk"])), "300");
+    }
+
+    /// The first set on a fresh install: the shared `@deploytix-sets` parent
+    /// does not exist yet and must be created; only the id directory must be new.
+    #[test]
+    fn the_first_set_creates_the_sets_parent() {
+        // Single filesystem: one body makes everything.
+        let fs = temp_fs("fresh");
+        std::fs::remove_dir_all(fs.join(SETS_DIR)).unwrap();
+        for base in ["@", "@etc", "@usr"] {
+            std::fs::create_dir_all(fs.join(base)).unwrap();
+        }
+        let (_, body) = create_set_bodies(&single(), &SubvolSet::base(), false).swap_remove(0);
+        assert!(run_body(&fs, "42", &body), "create failed on a fresh fs");
+        assert!(fs.join(SETS_DIR).join("42").join("usr").exists());
+        let _ = std::fs::remove_dir_all(fs);
+
+        // Separate /usr filesystem: each body runs on its own fresh fs.
+        let devices = multi();
+        let bodies = create_set_bodies(&devices, &SubvolSet::base(), false);
+        for (i, (_, body)) in bodies.iter().enumerate() {
+            let fs = temp_fs(&format!("fresh-multi-{i}"));
+            std::fs::remove_dir_all(fs.join(SETS_DIR)).unwrap();
+            for base in ["@", "@etc", "@usr"] {
+                std::fs::create_dir_all(fs.join(base)).unwrap();
+            }
+            assert!(
+                run_body(&fs, "42", body),
+                "create failed on a fresh fs: {body}"
+            );
+            let _ = std::fs::remove_dir_all(fs);
+        }
+    }
+
+    #[test]
+    fn creating_a_set_over_an_existing_directory_fails() {
+        let fs = temp_fs("collide");
+        for base in ["@", "@etc", "@usr"] {
+            std::fs::create_dir_all(fs.join(base)).unwrap();
+        }
+        std::fs::create_dir_all(fs.join(SETS_DIR).join("42")).unwrap();
+        let devices = single();
+        let (_, body) = create_set_bodies(&devices, &SubvolSet::base(), false).swap_remove(0);
+        assert!(
+            !run_body(&fs, "42", &body),
+            "an existing set directory must not be reused"
+        );
+        assert!(!fs.join(SETS_DIR).join("42").join("root").exists());
+        let _ = std::fs::remove_dir_all(fs);
     }
 
     #[test]

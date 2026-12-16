@@ -320,10 +320,11 @@ Unit-testable with no disk:
 - The validation rules above.
 - The `useradd` command shape for adopted versus fresh UID.
 
-End-to-end: the existing `src-rehearsal/` + `deploytix rehearse` harness writes
-to a real disk and then wipes it, which is the right place. Install, write a
-sentinel into `/home/<user>`, recovery-install, assert the sentinel survives
-and is owned by the new user.
+End-to-end: install and recovery-install by hand on a spare disk, writing a
+sentinel into `/home/<user>` in between, and assert the sentinel survives and
+is owned by the new user. `deploytix rehearse` refuses configs with
+`reuse_home = true`: its closing wipe blanks the partition table, which would
+delete the HOME partition the recovery is meant to keep.
 
 ---
 

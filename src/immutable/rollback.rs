@@ -132,6 +132,10 @@ pub fn resolve_target(cmd: &CommandRunner, selection: Option<&str>) -> Result<St
 
 /// Perform a rollback to `selection` (see [`resolve_target`]).
 pub fn run_rollback(cmd: &CommandRunner, selection: Option<&str>, reboot: bool) -> Result<()> {
+    // Serialise against `deploytix update`: both regenerate grub.cfg through
+    // the same scratch chroot, and an update's prune could delete the set
+    // this rollback just resolved.
+    let _lock = crate::immutable::update::acquire_update_lock(cmd)?;
     let pointer = resolve_target(cmd, selection)?;
     info!("[immutable] Rolling back: default boot -> {}", pointer);
     let devices = detect_devices();

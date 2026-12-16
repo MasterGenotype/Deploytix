@@ -220,6 +220,27 @@ pub fn classify_args(extra: &[String]) -> (Vec<String>, Vec<String>) {
     (files, names)
 }
 
+/// Refuse repo targets that are not plain package names (optionally
+/// `repo/name`). They are joined into a root shell command, so `x; cmd`
+/// must never get that far.
+pub fn validate_repo_names(names: &[String]) -> Result<()> {
+    for n in names {
+        let ok = match n.split_once('/') {
+            Some((repo, pkg)) => {
+                crate::aur::rpc::is_valid_package_name(repo)
+                    && crate::aur::rpc::is_valid_package_name(pkg)
+            }
+            None => crate::aur::rpc::is_valid_package_name(n),
+        };
+        if !ok {
+            return Err(DeploytixError::ConfigError(format!(
+                "'{n}' is not a valid package name"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Build the ordered pacman invocation(s) for a transaction. `staged_files` are
 /// absolute paths valid *inside the chroot*; `names` are repo package names.
 ///
@@ -246,20 +267,21 @@ pub fn classify_args(extra: &[String]) -> (Vec<String>, Vec<String>) {
 /// questions (a `Color` line in pacman.conf would otherwise add them), and
 /// `--noprogressbar` keeps the transcript to lines.
 pub fn pacman_cmds(staged_files: &[String], names: &[String], upgrade: bool) -> Vec<String> {
+    use crate::utils::shell::{quote, quote_all};
     const PACMAN: &str = "pacman --noprogressbar --color never";
     let mut cmds = Vec::new();
     if upgrade || (staged_files.is_empty() && names.is_empty()) {
         let mut c = format!("{PACMAN} -Syu");
         for n in names {
             c.push(' ');
-            c.push_str(n);
+            c.push_str(&quote(n));
         }
         cmds.push(c);
     } else if !names.is_empty() {
-        cmds.push(format!("{PACMAN} -S {}", names.join(" ")));
+        cmds.push(format!("{PACMAN} -S {}", quote_all(names)));
     }
     if !staged_files.is_empty() {
-        cmds.push(format!("{PACMAN} -U {}", staged_files.join(" ")));
+        cmds.push(format!("{PACMAN} -U {}", quote_all(staged_files)));
     }
     cmds
 }
@@ -565,7 +587,7 @@ where
         // the way), so what this transaction records rolls back with what it
         // installs. Must run after the /var rbind above, which is what the
         // bind covers, and before pacman writes a single entry.
-        pacman_db::ensure_in_target(cmd, &target);
+        pacman_db::ensure_in_target(cmd, &target)?;
         let changes = body(cmd, &target, &id)?;
         // Any of the bodies can reinstall `hhd-git` (`--aur`, `deploytix aur`,
         // a local package), which reverts deploytix's patches to it — and on
@@ -584,8 +606,38 @@ where
         let _ = std::fs::remove_dir_all(PKG_STAGE_DIR);
     }
 
-    // Best-effort history entry, written for failures too — a failed
-    // transaction is exactly what a user wants to look at afterwards.
+    // Activate only a transaction that succeeded. `id` is the newest set by
+    // construction (ids are epoch seconds), so this is always a step forward,
+    // never back onto an older one.
+    let root_subvol = snapshot::set_root_subvol(&id);
+    let result = result
+        .and_then(|changes| boot::activate_target(cmd, &devices, &root_subvol).map(|()| changes));
+
+    // On failure, discard the set — unless the boot config already names it
+    // (an activation that failed after grub.cfg was rewritten, e.g. while
+    // rebuilding a signed EFI binary): deleting it then would leave the next
+    // boot pointing at a set that no longer exists.
+    let mut kept_note = None;
+    if result.is_err() {
+        if !cmd.is_dry_run() && boot::grub_cfg_pointer().as_deref() == Some(root_subvol.as_str()) {
+            warn!(
+                "[immutable] Activation failed after the boot config was already pointed at \
+                 set {}; keeping it so the next boot has a target. Run `deploytix rollback` \
+                 to go back to {}.",
+                id, running
+            );
+            kept_note = Some(format!(
+                " (set {id} was kept: the boot config already points at it)"
+            ));
+        } else {
+            warn!("[immutable] Transaction failed; discarding set {}", id);
+            let _ = snapshot::delete_set(cmd, &devices, &id);
+        }
+    }
+
+    // Best-effort history entry with the real outcome, written after
+    // activation and for failures too — a failed transaction is exactly what
+    // a user wants to look at afterwards.
     if !cmd.is_dry_run() {
         history::write_record(&history::UpdateRecord {
             started_at,
@@ -596,44 +648,41 @@ where
             request,
             outcome: match &result {
                 Ok(_) => history::Outcome::Succeeded,
-                Err(e) => history::Outcome::Failed(e.to_string()),
+                Err(e) => {
+                    history::Outcome::Failed(format!("{e}{}", kept_note.as_deref().unwrap_or("")))
+                }
             },
             changes: result.as_ref().ok().cloned().unwrap_or_default(),
         });
     }
 
-    match result {
-        Ok(_) => {
-            // `id` is the newest set by construction (ids are epoch seconds),
-            // so this is always a step forward, never back onto an older one.
-            boot::activate_target(cmd, &devices, &snapshot::set_root_subvol(&id))?;
-            // `running` was captured before the activation above: reading the
-            // boot pointer here would return the set we just staged, leaving
-            // the actually-booted set unprotected and eligible for deletion.
-            prune_sets(cmd, &devices, opts.keep_sets, &running, &id)?;
-            if composing {
-                info!(
-                    "[immutable] Ready. Set {} composes this update with the one already \
-                     staged ({}); reboot to activate it (rollback: `deploytix rollback`).",
-                    id, session.staged
-                );
-            } else {
-                info!(
-                    "[immutable] Ready. Reboot to activate set {} (rollback: `deploytix rollback`).",
-                    id
-                );
-            }
-            if opts.reboot {
-                cmd.run("reboot", &[])?;
-            }
-            Ok(())
-        }
-        Err(e) => {
-            warn!("[immutable] Transaction failed; discarding set {}", id);
-            let _ = snapshot::delete_set(cmd, &devices, &id);
-            Err(e)
-        }
+    result?;
+
+    // The new set is staged and will boot. Pruning old sets is housekeeping:
+    // a failure here must not be reported as a failed update (the GUI would
+    // then say the running system is unchanged about a set that will boot).
+    // `running` was captured before the activation: reading the boot pointer
+    // now would return the set just staged, leaving the actually-booted set
+    // unprotected and eligible for deletion.
+    if let Err(e) = prune_sets(cmd, &devices, opts.keep_sets, &running, &id) {
+        warn!("[immutable] Could not prune old sets: {}", e);
     }
+    if composing {
+        info!(
+            "[immutable] Ready. Set {} composes this update with the one already \
+             staged ({}); reboot to activate it (rollback: `deploytix rollback`).",
+            id, session.staged
+        );
+    } else {
+        info!(
+            "[immutable] Ready. Reboot to activate set {} (rollback: `deploytix rollback`).",
+            id
+        );
+    }
+    if opts.reboot {
+        cmd.run("reboot", &[])?;
+    }
+    Ok(())
 }
 
 /// The helper and build user an `--aur` update will build with, or why it
@@ -677,6 +726,7 @@ pub fn run_update(
     opts: &UpdateOptions,
 ) -> Result<()> {
     let (local_files, repo_names) = classify_args(extra_packages);
+    validate_repo_names(&repo_names)?;
     let mut request = history::Request::classify(&repo_names, &local_files);
     let requested: Vec<String> = extra_packages.to_vec();
     // `--aur` rebuilds against upgraded libraries, so it upgrades the system;
@@ -723,6 +773,35 @@ pub fn run_update(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ── package names never reach the shell raw (N-5) ───────────────────────
+
+    #[test]
+    fn repo_names_are_validated() {
+        let ok: Vec<String> = ["firefox", "extra/foo", "lib32-mesa", "gtk+3"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        validate_repo_names(&ok).unwrap();
+        for bad in ["x; id", "$(id)", "a b", "-x", "a/b/c", "`id`"] {
+            assert!(validate_repo_names(&[bad.to_string()]).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn pacman_cmds_quote_their_targets() {
+        let cmds = pacman_cmds(
+            &["/var/tmp/a b.pkg.tar.zst".into()],
+            &["x;id".into()],
+            false,
+        );
+        assert!(cmds[0].ends_with("-S 'x;id'"), "{}", cmds[0]);
+        assert!(
+            cmds[1].ends_with("-U '/var/tmp/a b.pkg.tar.zst'"),
+            "{}",
+            cmds[1]
+        );
+    }
 
     fn devices() -> ImmutableDevices {
         ImmutableDevices {

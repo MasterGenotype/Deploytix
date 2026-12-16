@@ -838,21 +838,14 @@ impl Installer {
 
         // 1. Unmount all filesystems under INSTALL_ROOT (deepest first)
         if let Ok(mounts) = fs::read_to_string("/proc/mounts") {
-            let mut mount_points: Vec<&str> = mounts
-                .lines()
-                .filter_map(|line| {
-                    let parts: Vec<&str> = line.split_whitespace().collect();
-                    if parts.len() >= 2 && parts[1].starts_with(INSTALL_ROOT) {
-                        Some(parts[1])
-                    } else {
-                        None
-                    }
-                })
-                .collect();
+            // At or under INSTALL_ROOT only: a bare prefix match would also
+            // take a sibling such as /installer.
+            let mut mount_points = crate::cleanup::mounts_under(&mounts, INSTALL_ROOT);
 
             mount_points.sort_by_key(|b| std::cmp::Reverse(b.matches('/').count()));
 
-            for mp in mount_points {
+            for mp in &mount_points {
+                let mp = mp.as_str();
                 info!("Emergency cleanup: unmounting {}", mp);
                 if self.cmd.force_run("umount", &[mp]).is_err() {
                     // Try lazy unmount as fallback
@@ -888,7 +881,12 @@ impl Installer {
                 .filter_map(|e| e.ok())
                 .filter_map(|e| {
                     let name = e.file_name().to_string_lossy().to_string();
-                    if name.starts_with("Crypt-") || name.starts_with("temporary-cryptsetup-") {
+                    // Only mappings on the target disk: the host's own
+                    // Crypt-Root on a deploytix-installed machine shares the
+                    // naming scheme and must not be force-closed.
+                    if (name.starts_with("Crypt-") || name.starts_with("temporary-cryptsetup-"))
+                        && crate::cleanup::owns_mapping(&name, Some(&self.config.disk.device))
+                    {
                         Some(name)
                     } else {
                         None
@@ -1019,6 +1017,22 @@ impl Installer {
         // than after basestrap, where the disk is already gone and there is no
         // stock kernel to fall back to.
         self.preflight_tkg_kernel()?;
+
+        // Refuse a disk that is in use: mounted (the live root included),
+        // holding active swap, or backing a mounted dm-crypt/LVM device.
+        // Repartitioning it would destroy the running system or another
+        // mounted filesystem. A leftover mount from an earlier failed run is
+        // the common case, so point at `deploytix cleanup`.
+        let users = crate::disk::detection::device_users(&self.config.disk.device);
+        if !users.is_empty() {
+            return Err(crate::utils::error::DeploytixError::DeviceMounted(format!(
+                "{} is in use and will not be repartitioned:\n  {}\n\
+                 Unmount it first (for a leftover install, run `deploytix cleanup`), \
+                 or pick another disk.",
+                self.config.disk.device,
+                users.join("\n  ")
+            )));
+        }
 
         // Get device info and compute layout
         let device_info = get_device_info(&self.config.disk.device)?;
@@ -1174,11 +1188,132 @@ impl Installer {
             size_sectors: home.size_sectors,
             part_uuid: home.part_uuid.clone(),
         });
+        let home_subvolume = home_part.subvolume_name.clone();
+
+        // Look inside before anything is rewritten: the filesystem must be
+        // the one this install will mount, and on btrfs the subvolume it
+        // will mount must already exist. Otherwise the install would fail at
+        // mount time after the rest of the disk was reformatted, or — for a
+        // btrfs home without @home — create an empty @home over the user's
+        // files and report success.
+        self.check_preserved_home(&home.node, credential.as_ref(), home_subvolume.as_deref())?;
 
         Ok(RecoveryPlan {
             home_partition: home,
             credential,
         })
+    }
+
+    /// Check what a recovery install is about to adopt: open the existing
+    /// home read-only (unlocking it with the verified credential when it is
+    /// encrypted), confirm its filesystem is the configured one, and on btrfs
+    /// that `subvolume` exists at the top level. Everything is closed again
+    /// before returning, whatever the outcome.
+    fn check_preserved_home(
+        &self,
+        node: &str,
+        credential: Option<&Credential>,
+        subvolume: Option<&str>,
+    ) -> Result<()> {
+        let expected = self.config.disk.filesystem.to_string();
+        if self.cmd.is_dry_run() {
+            println!(
+                "  [dry-run] Would open {} read-only and check it holds {}{}",
+                node,
+                expected,
+                subvolume
+                    .map(|s| format!(" with subvolume {}", s))
+                    .unwrap_or_default()
+            );
+            return Ok(());
+        }
+
+        const CHECK_MAPPER: &str = "deploytix-recovery-check";
+        let device = match credential {
+            Some(cred) => {
+                let out = crate::configure::encryption::run_cryptsetup(
+                    &["open", "--readonly", node, CHECK_MAPPER],
+                    cred,
+                    "cryptsetup open --readonly",
+                )?;
+                if !out.status.success() {
+                    return Err(DeploytixError::CommandFailed {
+                        command: "cryptsetup open --readonly".to_string(),
+                        stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+                    });
+                }
+                format!("/dev/mapper/{}", CHECK_MAPPER)
+            }
+            None => node.to_string(),
+        };
+
+        let checked = (|| -> Result<()> {
+            let found = self
+                .cmd
+                .run("blkid", &["-p", "-o", "value", "-s", "TYPE", &device])
+                .ok()
+                .flatten()
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .unwrap_or_default();
+            if !found.eq_ignore_ascii_case(&expected) {
+                return Err(DeploytixError::ValidationError(format!(
+                    "recovery.reuse_home: the existing home on {} holds {}, but the \
+                     config asks for {}. The preserved home is never reformatted, so \
+                     the filesystems must match. Nothing has been changed on the disk.",
+                    node,
+                    if found.is_empty() {
+                        "no recognisable filesystem"
+                    } else {
+                        found.as_str()
+                    },
+                    expected,
+                )));
+            }
+
+            let Some(subvol) = subvolume else {
+                return Ok(());
+            };
+            if self.config.disk.filesystem != Filesystem::Btrfs {
+                return Ok(());
+            }
+            let mnt = crate::utils::paths::runtime_path(&format!(
+                "recovery-check-{}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&mnt)?;
+            let mounted = self.cmd.run(
+                "mount",
+                &["-t", "btrfs", "-o", "ro,subvolid=5", &device, &mnt],
+            );
+            let has_subvol = mounted.is_ok()
+                && self
+                    .cmd
+                    .run(
+                        "btrfs",
+                        &["subvolume", "show", &format!("{}/{}", mnt, subvol)],
+                    )
+                    .is_ok();
+            if mounted.is_ok() {
+                let _ = self.cmd.run("umount", &[&mnt]);
+            }
+            let _ = fs::remove_dir(&mnt);
+            mounted?;
+            if !has_subvol {
+                return Err(DeploytixError::ValidationError(format!(
+                    "recovery.reuse_home: the existing btrfs home on {} has no {} \
+                     subvolume (it was probably installed with subvolumes off). \
+                     Adopting it would mount a new, empty {} over your files. \
+                     Nothing has been changed on the disk.",
+                    node, subvol, subvol
+                )));
+            }
+            Ok(())
+        })();
+
+        if credential.is_some() {
+            let _ = self.cmd.run("cryptsetup", &["close", CHECK_MAPPER]);
+        }
+        checked
     }
 
     /// Obtain a credential that demonstrably opens the existing HOME

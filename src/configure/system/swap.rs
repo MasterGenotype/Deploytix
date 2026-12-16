@@ -556,31 +556,33 @@ pub fn get_swap_file_offset(swap_file: &str) -> Result<u64> {
         });
     }
 
-    // Parse filefrag output to get physical offset
-    // Format: "   0:        0..    8191:     123456..    131647: ..."
     let stdout = String::from_utf8_lossy(&output.stdout);
-    for line in stdout.lines() {
-        if line.contains("0:") && line.contains("..") {
-            // Find the physical start offset
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            for (i, part) in parts.iter().enumerate() {
-                if part.contains("..") && i > 0 {
-                    // Previous part should be the logical extent, next should be physical
-                    if let Some(phys_part) = parts.get(i + 1) {
-                        let phys_str = phys_part.split("..").next().unwrap_or("0");
-                        if let Ok(offset) = phys_str.parse::<u64>() {
-                            return Ok(offset);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    Err(DeploytixError::CommandFailed {
+    parse_filefrag_first_physical(&stdout).ok_or_else(|| DeploytixError::CommandFailed {
         command: "get_swap_file_offset".to_string(),
-        stderr: "Could not determine swap file offset".to_string(),
+        stderr: format!("Could not find the first extent in `filefrag -v {swap_file}` output"),
     })
+}
+
+/// Physical start block of the file's first extent (logical offset 0) from
+/// `filefrag -v` output.
+///
+/// The extent table looks like this, and wide numbers can run into each
+/// other with no space before the colon:
+///
+/// ```text
+///  ext:     logical_offset:        physical_offset: length:   expected: flags:
+///    0:        0..   32767:      34816..     67583:  32768:
+///    1:    32768..   65535:    1081344..   1114111:  32768:      67584: last,eof
+/// ```
+///
+/// So the row is found by its trimmed form starting with `0:`, split on `:`,
+/// and the physical start is field 2 up to `..`. The old parser took the
+/// token *after* the first one containing `..`, which is the logical end
+/// (`32767:`), and kept scanning other lines when that failed to parse.
+pub fn parse_filefrag_first_physical(output: &str) -> Option<u64> {
+    let row = output.lines().find(|l| l.trim_start().starts_with("0:"))?;
+    let physical = row.split(':').nth(2)?;
+    physical.split("..").next()?.trim().parse::<u64>().ok()
 }
 
 /// The block device backing whatever filesystem holds `path`, as a `resume=`
@@ -746,6 +748,39 @@ pub fn swap_file_fstab_entry(config: &DeploymentConfig) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ── filefrag parse (N-4) ─────────────────────────────────────────────────
+
+    const FILEFRAG_EXT4: &str = "Filesystem type is: ef53
+File size of /mnt/swap/swapfile is 268435456 (65536 blocks of 4096 bytes)
+ ext:     logical_offset:        physical_offset: length:   expected: flags:
+   0:        0..   32767:      34816..     67583:  32768:            unwritten
+   1:    32768..   65535:    1081344..   1114111:  32768:      67584: last,unwritten,eof
+/mnt/swap/swapfile: 2 extents found
+";
+
+    #[test]
+    fn filefrag_first_extent_physical_start() {
+        assert_eq!(parse_filefrag_first_physical(FILEFRAG_EXT4), Some(34816));
+    }
+
+    #[test]
+    fn filefrag_glued_wide_numbers() {
+        let out = " ext:     logical_offset:        physical_offset: length:   expected: flags:\n\
+                   0:        0..  262143:12345678901..12346002612: 262144:             last,eof\n";
+        assert_eq!(parse_filefrag_first_physical(out), Some(12345678901));
+    }
+
+    #[test]
+    fn filefrag_without_an_extent_row_is_none() {
+        assert_eq!(
+            parse_filefrag_first_physical("Filesystem type is: ef53\n"),
+            None
+        );
+        // A later row ending in "10:" must not be mistaken for the first extent.
+        let out = "  10:   327680..  360447:   9999999..  10032766:  32768:\n";
+        assert_eq!(parse_filefrag_first_physical(out), None);
+    }
 
     fn mutable() -> DeploymentConfig {
         let mut c = DeploymentConfig::sample();

@@ -4,8 +4,6 @@ use crate::disk::detection::{get_device_info, partition_path};
 use crate::disk::layouts::{extents_overlap, ComputedLayout, PartitionDef};
 use crate::utils::command::CommandRunner;
 use crate::utils::error::{DeploytixError, Result};
-use std::fs;
-use std::io::Write;
 use tracing::info;
 use uuid::Uuid;
 
@@ -226,15 +224,6 @@ pub fn apply_partitions(cmd: &CommandRunner, device: &str, layout: &ComputedLayo
         return Ok(());
     }
 
-    // Write script to a scratch file. /run rather than /tmp: an install driven
-    // from a deployed immutable host has a read-only /tmp inside the sealed
-    // image, and this write is the first thing that would fail.
-    let script_path = crate::utils::paths::runtime_path("partition_script");
-    let script_path = script_path.as_str();
-    let mut file = fs::File::create(script_path)?;
-    file.write_all(script.as_bytes())?;
-    drop(file);
-
     // Clear filesystem signatures.
     //
     // With nothing pinned this is the whole device, as it always was. With a
@@ -273,24 +262,17 @@ pub fn apply_partitions(cmd: &CommandRunner, device: &str, layout: &ComputedLayo
         }
     }
 
-    // Apply with sfdisk - pipe script via stdin from file
+    // Apply with sfdisk, the script on its stdin. Through the CommandRunner
+    // like every other command, so it is recorded (rehearsal) and honours
+    // interrupts; and no scratch file at a fixed path is written.
     info!("Writing new GPT partition table to {}...", device);
-    let result = std::process::Command::new("sfdisk")
-        .arg(device)
-        .stdin(fs::File::open(script_path)?)
-        .output()
-        .map_err(|e| DeploytixError::CommandFailed {
-            command: "sfdisk".to_string(),
-            stderr: e.to_string(),
+    cmd.run_with_stdin("sfdisk", &[device], &script)
+        .map_err(|e| match e {
+            DeploytixError::CommandFailed { stderr, .. } => {
+                DeploytixError::PartitionError(format!("sfdisk failed: {}", stderr))
+            }
+            other => other,
         })?;
-
-    if !result.status.success() {
-        let stderr = String::from_utf8_lossy(&result.stderr);
-        return Err(DeploytixError::PartitionError(format!(
-            "sfdisk failed: {}",
-            stderr
-        )));
-    }
 
     // Notify kernel of partition changes
     info!(
@@ -299,9 +281,6 @@ pub fn apply_partitions(cmd: &CommandRunner, device: &str, layout: &ComputedLayo
     );
     let _ = cmd.run("partprobe", &[device]);
     let _ = cmd.run("udevadm", &["settle"]);
-
-    // Clean up
-    let _ = fs::remove_file(script_path);
 
     info!(
         "Partitioning of {} complete ({} partitions created)",

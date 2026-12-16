@@ -5,7 +5,7 @@ use crate::utils::command::CommandRunner;
 use crate::utils::error::Result;
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use tracing::info;
+use tracing::{info, warn};
 
 /// Create user account
 pub fn create_user(
@@ -44,14 +44,7 @@ pub fn create_user(
     // Set password using chpasswd, passing credentials via a temp file to
     // avoid shell injection when the password contains single quotes or
     // other shell metacharacters.
-    let temp_path = format!("{}/var/tmp/.deploytix_chpasswd", install_root);
-    fs::write(&temp_path, format!("{}:{}\n", username, password))?;
-    let mut perms = fs::metadata(&temp_path)?.permissions();
-    perms.set_mode(0o600);
-    fs::set_permissions(&temp_path, perms)?;
-    let result = cmd.run_in_chroot(install_root, "chpasswd < /var/tmp/.deploytix_chpasswd");
-    let _ = fs::remove_file(&temp_path);
-    result?;
+    run_chpasswd(cmd, install_root, username, password)?;
 
     // Configure sudoers if user should be sudoer
     if config.user.sudoer {
@@ -65,6 +58,22 @@ pub fn create_user(
     configure_bashrc_path(install_root, username)?;
 
     info!("User {} created successfully", username);
+    Ok(())
+}
+
+/// Set `user`'s password with chpasswd inside the target.
+///
+/// The `user:password` line goes through a file rather than the shell
+/// command line, so quotes and metacharacters in the password are inert. The
+/// file is created 0600 from the start (it used to be written world-readable
+/// and chmodded afterwards) and removed whether or not chpasswd succeeds.
+fn run_chpasswd(cmd: &CommandRunner, install_root: &str, user: &str, password: &str) -> Result<()> {
+    let temp_path = format!("{}/var/tmp/.deploytix_chpasswd", install_root);
+    let _ = fs::remove_file(&temp_path);
+    crate::utils::secret::write_private(&temp_path, format!("{}:{}\n", user, password))?;
+    let result = cmd.run_in_chroot(install_root, "chpasswd < /var/tmp/.deploytix_chpasswd");
+    let _ = fs::remove_file(&temp_path);
+    result?;
     Ok(())
 }
 
@@ -96,11 +105,29 @@ fn existing_home_ownership(
         uid: meta.uid(),
         gid: meta.gid(),
     };
+    if !is_regular_id(ownership.uid) || !is_regular_id(ownership.gid) {
+        // A root- or system-owned /home/<user> would give the new account
+        // uid 0 (or a system id) and abort the install late, or worse.
+        warn!(
+            "Recovery install: /home/{} is owned by uid {} / gid {}, which is not a \
+             regular user id (below {}); creating the account normally instead. \
+             Fix the ownership of the preserved files after the install.",
+            username, ownership.uid, ownership.gid, FIRST_REGULAR_ID
+        );
+        return None;
+    }
     info!(
         "Recovery install: adopting uid {} / gid {} from the existing /home/{}",
         ownership.uid, ownership.gid, username
     );
     Some(ownership)
+}
+
+/// Lowest uid/gid a recovery install will hand to the adopted account.
+const FIRST_REGULAR_ID: u32 = 1000;
+
+fn is_regular_id(id: u32) -> bool {
+    id >= FIRST_REGULAR_ID && id != u32::MAX && id != 65534
 }
 
 /// Build the `useradd` invocation for this account.
@@ -115,16 +142,19 @@ fn build_useradd_command(
     groups_str: &str,
     existing: Option<HomeOwnership>,
 ) -> String {
+    // Validation already restricts these to plain account names; quoting is
+    // the second line of defence for the root shell this runs in.
+    let user = crate::utils::shell::quote(username);
+    let groups = crate::utils::shell::quote(groups_str);
     match existing {
         Some(HomeOwnership { uid, gid }) => format!(
-            "groupadd -g {gid} {username} 2>/dev/null || true; \
-             useradd -M -u {uid} -g {gid} -G {groups} -s /bin/bash {username}",
-            gid = gid,
-            uid = uid,
-            groups = groups_str,
-            username = username,
+            // Reuse the gid if a group already has it; otherwise create the
+            // user's group with it. A failing groupadd (name or gid clash)
+            // stops here instead of being swallowed.
+            "{{ getent group {gid} >/dev/null || groupadd -g {gid} {user}; }} && \
+             useradd -M -u {uid} -g {gid} -G {groups} -s /bin/bash {user}",
         ),
-        None => format!("useradd -m -G {} -s /bin/bash {}", groups_str, username),
+        None => format!("useradd -m -G {groups} -s /bin/bash {user}"),
     }
 }
 
@@ -173,38 +203,64 @@ fn configure_bashrc_path(install_root: &str, username: &str) -> Result<()> {
     Ok(())
 }
 
-/// Configure sudoers for wheel group
+/// Drop-in that grants the wheel group sudo. Behaviour is unchanged from the
+/// old in-place edit (NOPASSWD, as the original bash installer did); only the
+/// mechanism moved.
+const SUDOERS_DROPIN: &str = "/etc/sudoers.d/10-deploytix-wheel";
+const SUDOERS_WHEEL_RULE: &str = "%wheel ALL=(ALL:ALL) NOPASSWD: ALL\n";
+
+/// Whether a sudoers file pulls in `/etc/sudoers.d` (`@includedir`, or the
+/// older `#includedir` spelling, which is a directive, not a comment).
+fn includes_sudoers_d(sudoers: &str) -> bool {
+    sudoers.lines().any(|l| {
+        let l = l.trim_start();
+        l.starts_with("@includedir /etc/sudoers.d") || l.starts_with("#includedir /etc/sudoers.d")
+    })
+}
+
+/// Configure sudoers for the wheel group.
+///
+/// Writes a 0440 drop-in under `/etc/sudoers.d` and checks it with
+/// `visudo -cf` inside the target, removing it again if the check fails.
+/// `/etc/sudoers` itself is no longer rewritten: the old code read it with
+/// `unwrap_or_default`, so a read failure replaced it with an empty file, and
+/// nothing checked the result. A sudoers that does not include
+/// `/etc/sudoers.d` is an error rather than a silent no-op.
 fn configure_sudoers(cmd: &CommandRunner, install_root: &str) -> Result<()> {
+    use crate::utils::error::DeploytixError;
     info!("Configuring sudoers for wheel group");
 
-    let sudoers_path = format!("{}/etc/sudoers", install_root);
-
     if cmd.is_dry_run() {
-        println!("  [dry-run] Would enable wheel group in sudoers");
+        println!(
+            "  [dry-run] Would write {} for the wheel group",
+            SUDOERS_DROPIN
+        );
         return Ok(());
     }
 
-    // Read current sudoers
-    let content = fs::read_to_string(&sudoers_path).unwrap_or_default();
+    let sudoers_path = format!("{}/etc/sudoers", install_root);
+    let content = fs::read_to_string(&sudoers_path).map_err(|e| {
+        DeploytixError::ConfigError(format!(
+            "cannot read {sudoers_path} to check that it includes /etc/sudoers.d: {e}"
+        ))
+    })?;
+    if !includes_sudoers_d(&content) {
+        return Err(DeploytixError::ConfigError(format!(
+            "{sudoers_path} does not include /etc/sudoers.d; not editing it in place. \
+             Add `@includedir /etc/sudoers.d` or grant wheel sudo by hand."
+        )));
+    }
 
-    // Enable wheel group NOPASSWD (matching original script behavior)
-    // Uncomment: # %wheel ALL=(ALL:ALL) NOPASSWD: ALL
-    let new_content = content
-        .lines()
-        .map(|line| {
-            if line.contains("# %wheel ALL=(ALL:ALL) NOPASSWD: ALL") {
-                "%wheel ALL=(ALL:ALL) NOPASSWD: ALL"
-            } else if line.contains("# %wheel ALL=(ALL) NOPASSWD: ALL") {
-                "%wheel ALL=(ALL) NOPASSWD: ALL"
-            } else {
-                line
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
+    let dir = format!("{}/etc/sudoers.d", install_root);
+    fs::create_dir_all(&dir)?;
+    let dropin = format!("{}{}", install_root, SUDOERS_DROPIN);
+    crate::utils::secret::write_private(&dropin, SUDOERS_WHEEL_RULE)?;
+    fs::set_permissions(&dropin, fs::Permissions::from_mode(0o440))?;
 
-    fs::write(&sudoers_path, new_content + "\n")?;
-
+    if let Err(e) = cmd.run_in_chroot(install_root, &format!("visudo -cf {}", SUDOERS_DROPIN)) {
+        let _ = fs::remove_file(&dropin);
+        return Err(e);
+    }
     Ok(())
 }
 
@@ -218,15 +274,7 @@ pub fn set_root_password(cmd: &CommandRunner, password: &str, install_root: &str
         return Ok(());
     }
 
-    // Pass credentials via a temp file to avoid shell injection.
-    let temp_path = format!("{}/var/tmp/.deploytix_chpasswd", install_root);
-    fs::write(&temp_path, format!("root:{}\n", password))?;
-    let mut perms = fs::metadata(&temp_path)?.permissions();
-    perms.set_mode(0o600);
-    fs::set_permissions(&temp_path, perms)?;
-    let result = cmd.run_in_chroot(install_root, "chpasswd < /var/tmp/.deploytix_chpasswd");
-    let _ = fs::remove_file(&temp_path);
-    result?;
+    run_chpasswd(cmd, install_root, "root", password)?;
 
     Ok(())
 }
@@ -251,6 +299,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn sudoers_includedir_detection() {
+        assert!(includes_sudoers_d(
+            "root ALL=(ALL:ALL) ALL\n@includedir /etc/sudoers.d\n"
+        ));
+        assert!(includes_sudoers_d("#includedir /etc/sudoers.d\n"));
+        assert!(!includes_sudoers_d("## @includedir /etc/sudoers.d\n"));
+        assert!(!includes_sudoers_d(""));
+    }
+
+    #[test]
+    fn useradd_quotes_username_and_groups() {
+        let c = build_useradd_command("alice", "wheel,video", None);
+        assert_eq!(c, "useradd -m -G wheel,video -s /bin/bash alice");
+    }
+
+    #[test]
     fn an_ordinary_install_creates_the_home_directory() {
         let cmd = build_useradd_command("gamer", "wheel,video", None);
         assert_eq!(cmd, "useradd -m -G wheel,video -s /bin/bash gamer");
@@ -269,7 +333,12 @@ mod tests {
                 gid: 1007,
             }),
         );
-        assert!(cmd.contains("groupadd -g 1007 gamer"));
+        assert!(cmd.contains("getent group 1007 >/dev/null || groupadd -g 1007 gamer; } &&"));
+        assert!(
+            !cmd.contains("|| true"),
+            "groupadd errors must not be hidden: {}",
+            cmd
+        );
         assert!(cmd.contains("useradd -M -u 1007 -g 1007 -G wheel,video -s /bin/bash gamer"));
         assert!(
             !cmd.contains("useradd -m"),
@@ -282,8 +351,27 @@ mod tests {
     /// than normalised to 1000.
     #[test]
     fn a_non_default_uid_is_carried_over_verbatim() {
-        let cmd =
-            build_useradd_command("gamer", "wheel", Some(HomeOwnership { uid: 2345, gid: 60 }));
-        assert!(cmd.contains("-u 2345 -g 60"), "unexpected command: {}", cmd);
+        let cmd = build_useradd_command(
+            "gamer",
+            "wheel",
+            Some(HomeOwnership {
+                uid: 2345,
+                gid: 1600,
+            }),
+        );
+        assert!(
+            cmd.contains("-u 2345 -g 1600"),
+            "unexpected command: {}",
+            cmd
+        );
+    }
+
+    #[test]
+    fn system_and_root_ids_are_not_adopted() {
+        assert!(!is_regular_id(0));
+        assert!(!is_regular_id(999));
+        assert!(!is_regular_id(65534));
+        assert!(is_regular_id(1000));
+        assert!(is_regular_id(2345));
     }
 }

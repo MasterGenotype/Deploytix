@@ -18,6 +18,11 @@ pub struct DeploymentConfig {
     /// Optional package collections (AUR helper, Wine, Gaming, GPU drivers)
     #[serde(default)]
     pub packages: PackagesConfig,
+    /// Set in configs written by [`DeploymentConfig::save_to`]: the
+    /// encryption password, user password and Wi-Fi passphrase were left
+    /// out, and `deploytix install -c` asks for them again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub secrets_redacted: bool,
 }
 
 /// One user-defined data partition.
@@ -68,7 +73,7 @@ impl CustomPartitionEntry {
 ///
 /// Everything here is opt-in and defaults off, so an ordinary install is
 /// unaffected.
-#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RecoveryConfig {
     /// Reuse the existing `/home` volume instead of recreating it.
     ///
@@ -91,6 +96,20 @@ pub struct RecoveryConfig {
     /// keyfile is rejected.
     #[serde(default = "default_true")]
     pub allow_passphrase_fallback: bool,
+}
+
+// Written by hand so an absent `[disk.recovery]` table means the same as an
+// empty one: `allow_passphrase_fallback` defaults to true either way. The
+// derived Default gave false, so `--reuse-home` on a config with no table
+// failed validation with "needs home_keyfile or allow_passphrase_fallback".
+impl Default for RecoveryConfig {
+    fn default() -> Self {
+        Self {
+            reuse_home: false,
+            home_keyfile: None,
+            allow_passphrase_fallback: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -215,7 +234,8 @@ pub struct SystemConfig {
 pub struct UserConfig {
     /// Username
     pub name: String,
-    /// User password
+    /// User password. Left out of saved configs (see `secrets_redacted`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub password: String,
     /// Additional groups
     #[serde(default = "default_groups")]
@@ -895,15 +915,80 @@ impl DeploymentConfig {
         self.packages.immutable_root && self.disk.use_lvm_thin
     }
 
-    /// Serialise the config to TOML and write it to `path`, creating
-    /// any missing parent directories.  Used by the post-install
-    /// extras step to persist user-entered extras for later re-runs.
+    /// A copy with every secret removed: the LUKS passphrase, the user's
+    /// password and the Wi-Fi passphrase. `secrets_redacted` is set so a
+    /// later `install -c` knows to ask for them instead of failing
+    /// validation or, for Wi-Fi, silently treating the network as open.
+    pub fn redacted(&self) -> Self {
+        let mut c = self.clone();
+        let had_any = c.disk.encryption_password.is_some()
+            || !c.user.password.is_empty()
+            || c.network.wifi_password.is_some();
+        c.disk.encryption_password = None;
+        c.user.password.clear();
+        c.network.wifi_password = None;
+        c.secrets_redacted = c.secrets_redacted || had_any;
+        c
+    }
+
+    /// TOML for a saved config: the [`redacted`](Self::redacted) copy.
+    pub fn to_saved_toml(&self) -> Result<String> {
+        Ok(toml::to_string_pretty(&self.redacted())?)
+    }
+
+    /// Write the config to `path` for later re-runs, creating any missing
+    /// parent directories.
+    ///
+    /// Secrets are never written: the file is the [`redacted`](Self::redacted)
+    /// copy, and it is still created owner-only (0600) because it names the
+    /// disk, the user and the network.
     pub fn save_to(&self, path: &Path) -> Result<()> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let content = toml::to_string_pretty(self)?;
-        std::fs::write(path, content)?;
+        let content = self.to_saved_toml()?;
+        crate::utils::secret::write_private(path, content)?;
+        Ok(())
+    }
+
+    /// ZFS as the data filesystem with `disk.encryption` on: refused by
+    /// [`validate`](Self::validate), see there.
+    pub fn zfs_encryption_conflict(&self) -> bool {
+        self.disk.encryption && self.disk.filesystem == Filesystem::Zfs
+    }
+
+    /// For a config loaded from a file that [`save_to`](Self::save_to)
+    /// wrote, ask for the secrets it left out. Does nothing for a config
+    /// that was not redacted.
+    pub fn prompt_for_redacted_secrets(&mut self) -> Result<()> {
+        if !self.secrets_redacted {
+            return Ok(());
+        }
+        println!("This config was saved without its passwords; enter them again.");
+        if self.disk.encryption && self.disk.encryption_password.is_none() {
+            self.disk.encryption_password = Some(prompt_password("Encryption password", true)?);
+        }
+        if self.user.password.is_empty() {
+            self.user.password =
+                prompt_password(&format!("Password for user {}", self.user.name), true)?;
+        }
+        if let Some(ssid) = self.network.wifi_ssid.clone() {
+            if self.network.wifi_password.is_none() {
+                let psk =
+                    dialoguer::Password::with_theme(&dialoguer::theme::ColorfulTheme::default())
+                        .with_prompt(format!(
+                            "Wi-Fi passphrase for '{}' (leave empty for an open network)",
+                            ssid
+                        ))
+                        .allow_empty_password(true)
+                        .interact()
+                        .map_err(|_| DeploytixError::UserCancelled)?;
+                if !psk.is_empty() {
+                    self.network.wifi_password = Some(psk);
+                }
+            }
+        }
+        self.secrets_redacted = false;
         Ok(())
     }
 
@@ -1451,6 +1536,7 @@ impl DeploymentConfig {
                 environment,
                 display_manager,
             },
+            secrets_redacted: false,
             packages: PackagesConfig {
                 install_yay,
                 install_warp_terminal,
@@ -1531,6 +1617,7 @@ impl DeploymentConfig {
                 display_manager: DisplayManager::default(),
             },
             packages: PackagesConfig::default(),
+            secrets_redacted: false,
         }
     }
 
@@ -1643,16 +1730,44 @@ impl DeploymentConfig {
                 "Username cannot contain spaces".to_string(),
             ));
         }
+        // The username and groups reach root shell command lines (useradd,
+        // groupadd, `sudo -u`, home paths), so they must be plain account
+        // names, not just "non-empty without spaces".
+        if !crate::utils::shell::is_valid_account_name(&self.user.name) {
+            return Err(DeploytixError::ValidationError(format!(
+                "Username '{}' is not valid: use lowercase letters, digits, '_' and '-', \
+                 starting with a letter or '_', at most 32 characters",
+                self.user.name
+            )));
+        }
+        if self.user.name == "root" {
+            return Err(DeploytixError::ValidationError(
+                "Username cannot be root".to_string(),
+            ));
+        }
+        if let Some(bad) = self
+            .user
+            .groups
+            .iter()
+            .find(|g| !crate::utils::shell::is_valid_account_name(g))
+        {
+            return Err(DeploytixError::ValidationError(format!(
+                "Group '{}' is not a valid group name",
+                bad
+            )));
+        }
 
-        // Validate password
-        if self.user.password.is_empty() {
+        // Validate password. A saved (redacted) config has none on purpose;
+        // `install -c` prompts for it before validating again.
+        if self.user.password.is_empty() && !self.secrets_redacted {
             return Err(DeploytixError::ValidationError(
                 "Password cannot be empty".to_string(),
             ));
         }
 
         // Validate encryption password if encryption enabled
-        if self.disk.encryption && self.disk.encryption_password.is_none() {
+        if self.disk.encryption && self.disk.encryption_password.is_none() && !self.secrets_redacted
+        {
             return Err(DeploytixError::ValidationError(
                 "Encryption password required when encryption is enabled".to_string(),
             ));
@@ -1670,6 +1785,20 @@ impl DeploymentConfig {
         if self.disk.use_lvm_thin && self.disk.filesystem == Filesystem::Zfs {
             return Err(DeploytixError::ValidationError(
                 "LVM thin provisioning is not supported with ZFS (ZFS manages its own volumes)"
+                    .to_string(),
+            ));
+        }
+
+        // `Installer::storage()` tests encryption before ZFS, so a ZFS +
+        // encryption config would take the multi-volume LUKS path and get
+        // LUKS + mkfs.zfs, which nothing downstream (initramfs hooks, fstab,
+        // the bootloader) knows how to boot. Neither LUKS-under-ZFS nor ZFS
+        // native encryption is implemented, so refuse the combination.
+        if self.zfs_encryption_conflict() {
+            return Err(DeploytixError::ValidationError(
+                "Encryption is not supported with a ZFS data filesystem yet \
+                 (neither LUKS under ZFS nor ZFS native encryption is implemented); \
+                 pick btrfs/ext4/xfs/f2fs for encryption, or turn encryption off"
                     .to_string(),
             ));
         }
@@ -2037,6 +2166,19 @@ impl DeploymentConfig {
 mod tests {
     use super::*;
 
+    // ── ZFS + encryption is refused (H-2) ────────────────────────────────
+
+    #[test]
+    fn zfs_with_encryption_is_refused() {
+        let mut c = DeploymentConfig::sample();
+        c.disk.filesystem = Filesystem::Zfs;
+        c.disk.encryption = true;
+        c.disk.encryption_password = Some("pw".into());
+        assert!(c.zfs_encryption_conflict());
+        c.disk.encryption = false;
+        assert!(!c.zfs_encryption_conflict());
+    }
+
     // ── immutable backend selection + validation ─────────────────────────────
 
     /// A minimal LVM-immutable-A/B config that passes the earlier validation
@@ -2339,7 +2481,66 @@ mod tests {
         );
     }
 
+    // ── Saved configs never hold secrets (C-2) ───────────────────────────
+
+    fn config_with_secrets() -> DeploymentConfig {
+        let mut c = DeploymentConfig::sample();
+        c.disk.encryption = true;
+        c.disk.encryption_password = Some("luks-secret".into());
+        c.user.password = "user-secret".into();
+        c.network.wifi_ssid = Some("home".into());
+        c.network.wifi_password = Some("wifi-secret".into());
+        c
+    }
+
+    #[test]
+    fn saved_toml_contains_no_secrets() {
+        let text = config_with_secrets().to_saved_toml().unwrap();
+        for secret in ["luks-secret", "user-secret", "wifi-secret"] {
+            assert!(!text.contains(secret), "{secret} leaked into:\n{text}");
+        }
+        assert!(text.contains("secrets_redacted = true"));
+    }
+
+    #[test]
+    fn saved_config_round_trips_and_validates() {
+        let text = config_with_secrets().to_saved_toml().unwrap();
+        let back: DeploymentConfig = toml::from_str(&text).unwrap();
+        assert!(back.secrets_redacted);
+        assert!(back.user.password.is_empty());
+        assert!(back.disk.encryption_password.is_none());
+        // `validate` does not reject it for the missing passwords;
+        // `install -c` asks for them first. (The sample's /dev/sda may not
+        // exist on the test host, which validate checks earlier.)
+        match back.validate() {
+            Ok(()) | Err(DeploytixError::DeviceNotFound(_)) => {}
+            Err(e) => panic!("redacted config rejected: {e}"),
+        }
+    }
+
+    #[test]
+    fn save_to_writes_owner_only_file() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = std::env::temp_dir().join(format!("dtx-save-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("nested").join("cfg.toml");
+        config_with_secrets().save_to(&path).unwrap();
+        let meta = std::fs::metadata(&path).unwrap();
+        assert_eq!(meta.mode() & 0o777, 0o600);
+        assert!(!std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("user-secret"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     // ── Recovery install validation ──────────────────────────────────────
+
+    #[test]
+    fn absent_recovery_table_allows_passphrase_fallback() {
+        // An absent table and an empty one must mean the same thing.
+        assert!(RecoveryConfig::default().allow_passphrase_fallback);
+        let empty: RecoveryConfig = toml::from_str("").unwrap();
+        assert_eq!(empty, RecoveryConfig::default());
+    }
 
     fn recovery_config() -> DeploymentConfig {
         let mut cfg = DeploymentConfig::sample();

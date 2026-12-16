@@ -107,6 +107,14 @@ pub fn run_aur_install(
             "no AUR packages given".to_string(),
         ));
     }
+    if let Some(bad) = packages
+        .iter()
+        .find(|p| !crate::aur::rpc::is_valid_package_name(p))
+    {
+        return Err(DeploytixError::ConfigError(format!(
+            "'{bad}' is not a valid AUR package name"
+        )));
+    }
     if let Some(reason) = refusal_reason(cap, crate::immutable::lvm_ab::detect()) {
         return Err(DeploytixError::ConfigError(reason));
     }
@@ -200,31 +208,80 @@ pub(crate) fn build_in_target(
     // which the kernel caps at half of RAM.
     build::ensure_build_root(cmd, target, build_user)?;
 
+    let before = crate::immutable::history::query_packages(cmd, target);
     cmd.run_in_chroot(target, &build_cmd(helper, build_user, packages))?;
+    let after = crate::immutable::history::query_packages(cmd, target);
+    let guarded = packages_to_guard(packages, &crate::immutable::history::diff(&before, &after));
 
     // A build that installs into /boot or replaces the kernel affects every
     // snapshot set at once, because /boot is shared and not snapshotted.
     // Checked after the build, when the file lists exist, and before the
-    // set is activated -- returning Err here throws the set away.
-    let lists = match cmd.run_in_chroot(target, &remove::file_list_cmd(packages))? {
+    // set is activated -- returning Err here throws the set away. Every
+    // package the build added or upgraded is checked, not just the ones
+    // asked for: the helper pulls in AUR dependencies too.
+    let lists = match cmd.run_in_chroot(target, &remove::file_list_cmd(&guarded))? {
         Some(o) => remove::parse_file_lists(&String::from_utf8_lossy(&o.stdout)),
         None => Vec::new(),
     };
     let encrypted = std::path::Path::new(crate::immutable::ROOT_FS_DEVICE).exists();
     if let Err(blocked) = remove::check_protected(&lists, encrypted) {
         warn!("[aur] Refusing to activate a set that touches shared boot state");
+        // The helper has already run `pacman -U` in a chroot whose /boot is
+        // the live, shared one, so discarding the set cannot undo what was
+        // written there. Say so rather than claim the guard protected it.
         return Err(DeploytixError::ConfigError(format!(
             "These packages write to state shared by every snapshot set, \
-             which no rollback can undo:\n  {}",
+             which no rollback can undo:\n  {}\n\
+             The new set has been discarded, but the build already ran with the \
+             shared /boot mounted: check /boot before rebooting.",
             blocked.join("\n  ")
         )));
     }
     Ok(())
 }
 
+/// The packages the shared-state guard must look at after a build: the ones
+/// asked for, plus every package the build added or upgraded (AUR
+/// dependencies the helper pulled in), each once.
+fn packages_to_guard(
+    requested: &[String],
+    changes: &crate::immutable::history::PackageChanges,
+) -> Vec<String> {
+    let mut names: Vec<String> = requested.to_vec();
+    names.extend(changes.added.iter().map(|p| p.name.clone()));
+    names.extend(changes.upgraded.iter().map(|p| p.name.clone()));
+    names.sort();
+    names.dedup();
+    names
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_guard_checks_dependencies_the_build_pulled_in() {
+        use crate::immutable::history::{diff, PackageChanges};
+        use std::collections::BTreeMap;
+        let before: BTreeMap<String, String> = [
+            ("base".to_string(), "1".to_string()),
+            ("libfoo".to_string(), "1".to_string()),
+        ]
+        .into();
+        let after: BTreeMap<String, String> = [
+            ("base".to_string(), "1".to_string()),
+            ("libfoo".to_string(), "2".to_string()),
+            ("foo-git".to_string(), "1".to_string()),
+            ("foo-dep".to_string(), "1".to_string()),
+        ]
+        .into();
+        let names = packages_to_guard(&["foo-git".to_string()], &diff(&before, &after));
+        assert_eq!(names, ["foo-dep", "foo-git", "libfoo"]);
+        assert_eq!(
+            packages_to_guard(&["x".to_string()], &PackageChanges::default()),
+            ["x"]
+        );
+    }
     use crate::aur::capability::{BuildUser, BuildUserSource};
     use crate::aur::helper::AurHelper;
 
