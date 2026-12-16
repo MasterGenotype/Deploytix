@@ -170,7 +170,7 @@ fn with_fs_root(device: &str, id: &str, body: &str) -> String {
 fn root_fs_snapshot_body(source: &SubvolSet, readonly: bool) -> String {
     let ro = if readonly { " -r" } else { "" };
     format!(
-        "mkdir \"$m/{SETS_DIR}/$id\" && \
+        "mkdir -p \"$m/{SETS_DIR}\" && mkdir \"$m/{SETS_DIR}/$id\" && \
          btrfs subvolume snapshot{ro} \"$m/{src_root}\" \"$m/{SETS_DIR}/$id/root\" && \
          btrfs subvolume snapshot{ro} \"$m/{src_etc}\" \"$m/{SETS_DIR}/$id/etc\"",
         ro = ro,
@@ -188,7 +188,7 @@ fn usr_fs_snapshot_body(source: &SubvolSet, readonly: bool, make_dir: bool) -> S
     // Plain `mkdir`, never `-p`: an id whose directory already exists must
     // fail here rather than snapshot into another set.
     let mkdir = if make_dir {
-        format!("mkdir \"$m/{SETS_DIR}/$id\" && ")
+        format!("mkdir -p \"$m/{SETS_DIR}\" && mkdir \"$m/{SETS_DIR}/$id\" && ")
     } else {
         String::new()
     };
@@ -499,6 +499,38 @@ mod tests {
         assert_eq!(next_set_id(300, &ids(&["100", "900"])), "901");
         // Non-numeric directories are ignored.
         assert_eq!(next_set_id(300, &ids(&["junk"])), "300");
+    }
+
+    /// The first set on a fresh install: the shared `@deploytix-sets` parent
+    /// does not exist yet and must be created; only the id directory must be new.
+    #[test]
+    fn the_first_set_creates_the_sets_parent() {
+        // Single filesystem: one body makes everything.
+        let fs = temp_fs("fresh");
+        std::fs::remove_dir_all(fs.join(SETS_DIR)).unwrap();
+        for base in ["@", "@etc", "@usr"] {
+            std::fs::create_dir_all(fs.join(base)).unwrap();
+        }
+        let (_, body) = create_set_bodies(&single(), &SubvolSet::base(), false).swap_remove(0);
+        assert!(run_body(&fs, "42", &body), "create failed on a fresh fs");
+        assert!(fs.join(SETS_DIR).join("42").join("usr").exists());
+        let _ = std::fs::remove_dir_all(fs);
+
+        // Separate /usr filesystem: each body runs on its own fresh fs.
+        let devices = multi();
+        let bodies = create_set_bodies(&devices, &SubvolSet::base(), false);
+        for (i, (_, body)) in bodies.iter().enumerate() {
+            let fs = temp_fs(&format!("fresh-multi-{i}"));
+            std::fs::remove_dir_all(fs.join(SETS_DIR)).unwrap();
+            for base in ["@", "@etc", "@usr"] {
+                std::fs::create_dir_all(fs.join(base)).unwrap();
+            }
+            assert!(
+                run_body(&fs, "42", body),
+                "create failed on a fresh fs: {body}"
+            );
+            let _ = std::fs::remove_dir_all(fs);
+        }
     }
 
     #[test]
