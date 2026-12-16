@@ -101,17 +101,120 @@ fn is_physical_disk(name: &str) -> bool {
 /// Check if a device (or any of its partitions) is mounted.
 ///
 /// Matches both the whole-disk device (e.g. `/dev/sda`) and any partition
-/// derived from it (e.g. `/dev/sda1`, `/dev/nvme0n1p2`).
+/// derived from it (e.g. `/dev/sda1`, `/dev/nvme0n1p2`), and anything stacked
+/// on top of them (dm-crypt, LVM). `/dev/sda` does not match `/dev/sdaa1`.
 fn is_device_mounted(device: &str) -> bool {
-    let prefix = partition_prefix(device);
-    let mounts = fs::read_to_string("/proc/mounts").unwrap_or_default();
-    mounts.lines().any(|line| {
-        if let Some(dev) = line.split_whitespace().next() {
-            dev == device || dev.starts_with(&prefix)
-        } else {
-            false
+    !device_users(device).is_empty()
+}
+
+/// True when `dev` is `disk` itself or one of its numbered partitions.
+///
+/// The suffix after the partition prefix must be all digits, so `/dev/sda`
+/// matches `/dev/sda1` but not `/dev/sdaa1`, and `/dev/nvme0n1` matches
+/// `/dev/nvme0n1p2` but not `/dev/nvme0n10p1`.
+pub fn is_disk_or_partition(dev: &str, disk: &str) -> bool {
+    if dev == disk {
+        return true;
+    }
+    let prefix = partition_prefix(disk);
+    match dev.strip_prefix(&prefix) {
+        Some(rest) => !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()),
+        None => false,
+    }
+}
+
+/// Every kernel block-device name that lives on `disk`: the disk, its
+/// partitions, and, transitively, every holder stacked on them (dm-crypt,
+/// LVM, dm-verity, md). Read from sysfs.
+fn disk_tree(disk_name: &str) -> std::collections::HashSet<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut queue = vec![disk_name.to_string()];
+    // Partitions are subdirectories of /sys/block/<disk> holding a `partition` file.
+    if let Ok(entries) = fs::read_dir(format!("/sys/block/{}", disk_name)) {
+        for e in entries.flatten() {
+            if e.path().join("partition").exists() {
+                queue.push(e.file_name().to_string_lossy().to_string());
+            }
         }
-    })
+    }
+    while let Some(name) = queue.pop() {
+        if !seen.insert(name.clone()) {
+            continue;
+        }
+        if let Ok(holders) = fs::read_dir(format!("/sys/class/block/{}/holders", name)) {
+            for h in holders.flatten() {
+                queue.push(h.file_name().to_string_lossy().to_string());
+            }
+        }
+    }
+    seen
+}
+
+/// Kernel name (`sda1`, `dm-3`) of a device path from /proc/mounts or
+/// /proc/swaps, following `/dev/mapper/*` and `/dev/disk/by-*` symlinks.
+fn kernel_name(dev: &str) -> Option<String> {
+    if !dev.starts_with("/dev/") {
+        return None;
+    }
+    let resolved = fs::canonicalize(dev).unwrap_or_else(|_| Path::new(dev).to_path_buf());
+    resolved
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+}
+
+/// Pure core of [`device_users`]: given the names that live on the disk and
+/// the (source, use) pairs from /proc/mounts and /proc/swaps, list each use
+/// whose source resolves into the tree. Sources whose kernel name cannot be
+/// resolved fall back to a digit-suffix match against the disk path.
+pub fn users_in_tree(
+    disk: &str,
+    tree: &std::collections::HashSet<String>,
+    sources: &[(String, String)],
+    resolve: impl Fn(&str) -> Option<String>,
+) -> Vec<String> {
+    let mut hits = Vec::new();
+    for (src, used_as) in sources {
+        let inside = match resolve(src) {
+            Some(name) => tree.contains(&name),
+            None => is_disk_or_partition(src, disk),
+        };
+        if inside && !hits.contains(used_as) {
+            hits.push(used_as.clone());
+        }
+    }
+    hits
+}
+
+/// Everything on the host that is currently using `disk` (or a partition of
+/// it, or a device stacked on one): mount points and active swap. Each entry
+/// reads like `"/dev/sda2 mounted on /"` or `"/dev/sda3 used as swap"`.
+///
+/// An empty list means the disk is free to repartition.
+pub fn device_users(disk: &str) -> Vec<String> {
+    let disk_name = Path::new(disk)
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let tree = disk_tree(&disk_name);
+
+    let mut sources = Vec::new();
+    let mounts = fs::read_to_string("/proc/mounts").unwrap_or_default();
+    for line in mounts.lines() {
+        let mut f = line.split_whitespace();
+        if let (Some(dev), Some(mnt)) = (f.next(), f.next()) {
+            // /proc/mounts octal-escapes spaces in mount points.
+            let mnt = mnt.replace("\\040", " ");
+            sources.push((dev.to_string(), format!("{} mounted on {}", dev, mnt)));
+        }
+    }
+    let swaps = fs::read_to_string("/proc/swaps").unwrap_or_default();
+    for line in swaps.lines().skip(1) {
+        if let Some(dev) = line.split_whitespace().next() {
+            sources.push((dev.to_string(), format!("{} used as swap", dev)));
+        }
+    }
+
+    users_in_tree(disk, &tree, &sources, kernel_name)
 }
 
 /// List available block devices
@@ -293,6 +396,48 @@ pub fn get_ram_mib() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ── is_disk_or_partition / users_in_tree ─────────────────────────────────
+
+    #[test]
+    fn disk_or_partition_requires_digit_suffix() {
+        assert!(is_disk_or_partition("/dev/sda", "/dev/sda"));
+        assert!(is_disk_or_partition("/dev/sda1", "/dev/sda"));
+        assert!(is_disk_or_partition("/dev/sda12", "/dev/sda"));
+        assert!(!is_disk_or_partition("/dev/sdaa1", "/dev/sda"));
+        assert!(!is_disk_or_partition("/dev/sdb1", "/dev/sda"));
+        assert!(is_disk_or_partition("/dev/nvme0n1p2", "/dev/nvme0n1"));
+        assert!(!is_disk_or_partition("/dev/nvme0n10p1", "/dev/nvme0n1"));
+        assert!(!is_disk_or_partition("/dev/nvme0n1p", "/dev/nvme0n1"));
+    }
+
+    #[test]
+    fn users_in_tree_follows_stacked_devices() {
+        let tree: std::collections::HashSet<String> = ["sda", "sda1", "sda2", "dm-0"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let sources = vec![
+            (
+                "/dev/mapper/Crypt-Root".to_string(),
+                "root on /".to_string(),
+            ),
+            ("/dev/sdb1".to_string(), "usb on /mnt".to_string()),
+            ("/dev/sdaa1".to_string(), "other on /srv".to_string()),
+            (
+                "/dev/sda1".to_string(),
+                "/dev/sda1 used as swap".to_string(),
+            ),
+        ];
+        let resolve = |s: &str| match s {
+            "/dev/mapper/Crypt-Root" => Some("dm-0".to_string()),
+            "/dev/sdb1" => Some("sdb1".to_string()),
+            "/dev/sdaa1" => Some("sdaa1".to_string()),
+            _ => None,
+        };
+        let hits = users_in_tree("/dev/sda", &tree, &sources, resolve);
+        assert_eq!(hits, vec!["root on /", "/dev/sda1 used as swap"]);
+    }
 
     // ── partition_prefix ─────────────────────────────────────────────────────
 

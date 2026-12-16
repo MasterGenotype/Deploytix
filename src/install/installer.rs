@@ -1020,6 +1020,22 @@ impl Installer {
         // stock kernel to fall back to.
         self.preflight_tkg_kernel()?;
 
+        // Refuse a disk that is in use: mounted (the live root included),
+        // holding active swap, or backing a mounted dm-crypt/LVM device.
+        // Repartitioning it would destroy the running system or another
+        // mounted filesystem. A leftover mount from an earlier failed run is
+        // the common case, so point at `deploytix cleanup`.
+        let users = crate::disk::detection::device_users(&self.config.disk.device);
+        if !users.is_empty() {
+            return Err(crate::utils::error::DeploytixError::DeviceMounted(format!(
+                "{} is in use and will not be repartitioned:\n  {}\n\
+                 Unmount it first (for a leftover install, run `deploytix cleanup`), \
+                 or pick another disk.",
+                self.config.disk.device,
+                users.join("\n  ")
+            )));
+        }
+
         // Get device info and compute layout
         let device_info = get_device_info(&self.config.disk.device)?;
         let disk_mib = device_info.size_mib();
