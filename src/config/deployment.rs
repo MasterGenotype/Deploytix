@@ -937,6 +937,12 @@ impl DeploymentConfig {
         Ok(())
     }
 
+    /// ZFS as the data filesystem with `disk.encryption` on: refused by
+    /// [`validate`](Self::validate), see there.
+    pub fn zfs_encryption_conflict(&self) -> bool {
+        self.disk.encryption && self.disk.filesystem == Filesystem::Zfs
+    }
+
     /// For a config loaded from a file that [`save_to`](Self::save_to)
     /// wrote, ask for the secrets it left out. Does nothing for a config
     /// that was not redacted.
@@ -1769,6 +1775,20 @@ impl DeploymentConfig {
             ));
         }
 
+        // `Installer::storage()` tests encryption before ZFS, so a ZFS +
+        // encryption config would take the multi-volume LUKS path and get
+        // LUKS + mkfs.zfs, which nothing downstream (initramfs hooks, fstab,
+        // the bootloader) knows how to boot. Neither LUKS-under-ZFS nor ZFS
+        // native encryption is implemented, so refuse the combination.
+        if self.zfs_encryption_conflict() {
+            return Err(DeploytixError::ValidationError(
+                "Encryption is not supported with a ZFS data filesystem yet \
+                 (neither LUKS under ZFS nor ZFS native encryption is implemented); \
+                 pick btrfs/ext4/xfs/f2fs for encryption, or turn encryption off"
+                    .to_string(),
+            ));
+        }
+
         if let Some(msg) = self.tkg_kernel_conflict() {
             return Err(DeploytixError::ValidationError(msg));
         }
@@ -2131,6 +2151,19 @@ impl DeploymentConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ── ZFS + encryption is refused (H-2) ────────────────────────────────
+
+    #[test]
+    fn zfs_with_encryption_is_refused() {
+        let mut c = DeploymentConfig::sample();
+        c.disk.filesystem = Filesystem::Zfs;
+        c.disk.encryption = true;
+        c.disk.encryption_password = Some("pw".into());
+        assert!(c.zfs_encryption_conflict());
+        c.disk.encryption = false;
+        assert!(!c.zfs_encryption_conflict());
+    }
 
     // ── immutable backend selection + validation ─────────────────────────────
 
