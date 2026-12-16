@@ -5,7 +5,7 @@ use crate::utils::command::CommandRunner;
 use crate::utils::error::Result;
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use tracing::info;
+use tracing::{info, warn};
 
 /// Create user account
 pub fn create_user(
@@ -105,11 +105,29 @@ fn existing_home_ownership(
         uid: meta.uid(),
         gid: meta.gid(),
     };
+    if !is_regular_id(ownership.uid) || !is_regular_id(ownership.gid) {
+        // A root- or system-owned /home/<user> would give the new account
+        // uid 0 (or a system id) and abort the install late, or worse.
+        warn!(
+            "Recovery install: /home/{} is owned by uid {} / gid {}, which is not a \
+             regular user id (below {}); creating the account normally instead. \
+             Fix the ownership of the preserved files after the install.",
+            username, ownership.uid, ownership.gid, FIRST_REGULAR_ID
+        );
+        return None;
+    }
     info!(
         "Recovery install: adopting uid {} / gid {} from the existing /home/{}",
         ownership.uid, ownership.gid, username
     );
     Some(ownership)
+}
+
+/// Lowest uid/gid a recovery install will hand to the adopted account.
+const FIRST_REGULAR_ID: u32 = 1000;
+
+fn is_regular_id(id: u32) -> bool {
+    id >= FIRST_REGULAR_ID && id != u32::MAX && id != 65534
 }
 
 /// Build the `useradd` invocation for this account.
@@ -130,7 +148,10 @@ fn build_useradd_command(
     let groups = crate::utils::shell::quote(groups_str);
     match existing {
         Some(HomeOwnership { uid, gid }) => format!(
-            "groupadd -g {gid} {user} 2>/dev/null || true; \
+            // Reuse the gid if a group already has it; otherwise create the
+            // user's group with it. A failing groupadd (name or gid clash)
+            // stops here instead of being swallowed.
+            "{{ getent group {gid} >/dev/null || groupadd -g {gid} {user}; }} && \
              useradd -M -u {uid} -g {gid} -G {groups} -s /bin/bash {user}",
         ),
         None => format!("useradd -m -G {groups} -s /bin/bash {user}"),
@@ -312,7 +333,12 @@ mod tests {
                 gid: 1007,
             }),
         );
-        assert!(cmd.contains("groupadd -g 1007 gamer"));
+        assert!(cmd.contains("getent group 1007 >/dev/null || groupadd -g 1007 gamer; } &&"));
+        assert!(
+            !cmd.contains("|| true"),
+            "groupadd errors must not be hidden: {}",
+            cmd
+        );
         assert!(cmd.contains("useradd -M -u 1007 -g 1007 -G wheel,video -s /bin/bash gamer"));
         assert!(
             !cmd.contains("useradd -m"),
@@ -325,8 +351,27 @@ mod tests {
     /// than normalised to 1000.
     #[test]
     fn a_non_default_uid_is_carried_over_verbatim() {
-        let cmd =
-            build_useradd_command("gamer", "wheel", Some(HomeOwnership { uid: 2345, gid: 60 }));
-        assert!(cmd.contains("-u 2345 -g 60"), "unexpected command: {}", cmd);
+        let cmd = build_useradd_command(
+            "gamer",
+            "wheel",
+            Some(HomeOwnership {
+                uid: 2345,
+                gid: 1600,
+            }),
+        );
+        assert!(
+            cmd.contains("-u 2345 -g 1600"),
+            "unexpected command: {}",
+            cmd
+        );
+    }
+
+    #[test]
+    fn system_and_root_ids_are_not_adopted() {
+        assert!(!is_regular_id(0));
+        assert!(!is_regular_id(999));
+        assert!(!is_regular_id(65534));
+        assert!(is_regular_id(1000));
+        assert!(is_regular_id(2345));
     }
 }
